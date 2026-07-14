@@ -35,13 +35,14 @@ class LoggingConfig:
 class SharpConfig:
     executable: Path
     checkpoint: Path | None = None
-    default_device: str = "cpu"
+    default_device: str = "auto"
 
 
 @dataclass
 class WebConfig:
     host: str = "127.0.0.1"
     port: int = 4173
+    allow_remote: bool = False
 
 
 @dataclass
@@ -70,7 +71,7 @@ class SharpLabConfig:
             sharp=SharpConfig(
                 executable=default_executable,
                 checkpoint=checkpoint,
-                default_device="cpu",
+                default_device="auto",
             ),
             web=WebConfig(),
             base_dir=root,
@@ -124,6 +125,7 @@ class SharpLabConfig:
             web=WebConfig(
                 host=str(web_section.get("host", default_config.web.host)),
                 port=int(web_section.get("port", default_config.web.port)),
+                allow_remote=bool(web_section.get("allow_remote", default_config.web.allow_remote)),
             ),
             base_dir=root,
             config_file=resolved_path.resolve(),
@@ -150,8 +152,18 @@ def _resolve_path(value: str | Path, root: Path) -> Path:
 def _default_base_dir(base_dir: Path | None) -> Path:
     if base_dir is not None:
         return Path(base_dir).expanduser().resolve()
+    override = os.environ.get("SHARP_LAB_HOME", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        resources = _macos_app_resources()
+        if resources is not None:
+            return (Path.home() / "Library" / "Application Support" / "Sharp Lab").resolve()
+        if sys.platform == "win32":
+            local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+            root = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+            return (root / "Sharp Lab").resolve()
+        return (Path.home() / ".local" / "share" / "Sharp Lab").resolve()
     return Path.cwd().resolve()
 
 
@@ -186,19 +198,53 @@ def _load_config_data(config_path: Path) -> dict[str, object]:
 
 def _default_sharp_paths(root: Path) -> tuple[Path, Path | None]:
     bundled_root = root / BUNDLED_RUNTIME_DIR
+    distribution_root = _frozen_distribution_root()
     default_sharp_root = Path.home() / "Desktop" / "ml-sharp"
-    bundled_candidates = _bundled_executable_candidates(root, bundled_root)
+    bundled_candidates: list[Path] = []
+    if distribution_root is not None:
+        bundled_candidates.extend(
+            _bundled_executable_candidates(distribution_root, distribution_root / BUNDLED_RUNTIME_DIR)
+        )
+    bundled_candidates.extend(_bundled_executable_candidates(root, bundled_root))
     external_candidates = _external_executable_candidates(default_sharp_root)
     executable = _first_existing_path(bundled_candidates + external_candidates)
     if executable is None:
         executable = bundled_candidates[0]
 
-    checkpoint = _first_existing_path(_bundled_checkpoint_candidates(root, bundled_root))
+    checkpoint_candidates: list[Path] = []
+    if distribution_root is not None:
+        checkpoint_candidates.extend(
+            _bundled_checkpoint_candidates(distribution_root, distribution_root / BUNDLED_RUNTIME_DIR)
+        )
+    checkpoint_candidates.extend(_bundled_checkpoint_candidates(root, bundled_root))
+    checkpoint = _first_existing_path(checkpoint_candidates)
     if checkpoint is None:
         default_checkpoint = default_sharp_root / "models" / "sharp_2572gikvuh.pt"
-        checkpoint = default_checkpoint.resolve() if default_checkpoint.exists() else None
+        if default_checkpoint.exists():
+            checkpoint = default_checkpoint.resolve()
+        elif distribution_root is not None and distribution_root in executable.resolve().parents:
+            checkpoint = (root / "models" / CHECKPOINT_FILENAMES[0]).resolve()
 
     return executable, checkpoint
+
+
+def _macos_app_resources() -> Path | None:
+    if not getattr(sys, "frozen", False) or sys.platform != "darwin":
+        return None
+    executable = Path(sys.executable).resolve()
+    if executable.parent.name != "MacOS" or executable.parent.parent.name != "Contents":
+        return None
+    resources = executable.parent.parent / "Resources"
+    return resources.resolve()
+
+
+def _frozen_distribution_root() -> Path | None:
+    if not getattr(sys, "frozen", False):
+        return None
+    resources = _macos_app_resources()
+    if resources is not None:
+        return resources
+    return Path(sys.executable).resolve().parent
 
 
 def _bundled_executable_candidates(root: Path, bundled_root: Path) -> list[Path]:

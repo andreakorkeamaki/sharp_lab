@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
-from typing import Callable
+from typing import Callable, Optional
 from urllib.parse import unquote, urlparse
 import zipfile
 
@@ -22,12 +23,12 @@ DEFAULT_SHARP_REPO_URL = "https://github.com/apple/ml-sharp.git"
 DEFAULT_SHARP_REPO_REF = "1eaa046834b81852261262b41b0919f5c1efdd2e"
 DEFAULT_SHARP_SOURCE_URL = f"https://github.com/apple/ml-sharp/archive/{DEFAULT_SHARP_REPO_REF}.zip"
 DEFAULT_RELEASE_REPOSITORY = "andreakorkeamaki/sharp_lab"
-DEFAULT_RELEASE_VERSION = "v0.1.17"
-DEFAULT_PYTORCH_CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu126"
+DEFAULT_RELEASE_VERSION = "v0.2.0"
+DEFAULT_PYTORCH_CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu128"
 CUDA_RUNTIME_MARKER = "cuda-runtime.json"
 
 
-StatusCallback = Callable[[str, float | None, str | None], None]
+StatusCallback = Callable[[str, Optional[float], Optional[str]], None]
 
 
 @dataclass(frozen=True)
@@ -35,14 +36,18 @@ class ReleaseManifest:
     build_flavor: str = "full"
     runtime_install_mode: str = "archive"
     runtime_archive_url: str | None = None
+    runtime_archive_sha256: str | None = None
     python_nuget_url: str | None = None
     python_package: str = DEFAULT_PYTHON_PACKAGE
     python_version: str = DEFAULT_PYTHON_VERSION
     sharp_source_url: str = DEFAULT_SHARP_SOURCE_URL
+    sharp_source_sha256: str | None = None
     sharp_repo_url: str = DEFAULT_SHARP_REPO_URL
     sharp_repo_ref: str = DEFAULT_SHARP_REPO_REF
     model_url: str = DEFAULT_MODEL_URL
+    model_sha256: str | None = None
     blender_addon_url: str | None = None
+    blender_addon_sha256: str | None = None
     release_repository: str = DEFAULT_RELEASE_REPOSITORY
     release_version: str = DEFAULT_RELEASE_VERSION
     studio_path: str = "/studio"
@@ -52,6 +57,10 @@ class ReleaseManifest:
     def load(cls, base_dir: Path) -> "ReleaseManifest":
         manifest_path = base_dir / RELEASE_MANIFEST_FILE
         if not manifest_path.exists():
+            bundled_manifest = _bundled_release_manifest_path()
+            if bundled_manifest is not None:
+                manifest_path = bundled_manifest
+        if not manifest_path.exists():
             return cls()
 
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -59,14 +68,18 @@ class ReleaseManifest:
             build_flavor=str(payload.get("build_flavor", "full")).lower(),
             runtime_install_mode=str(payload.get("runtime_install_mode", "archive")).lower(),
             runtime_archive_url=payload.get("runtime_archive_url"),
+            runtime_archive_sha256=payload.get("runtime_archive_sha256"),
             python_nuget_url=payload.get("python_nuget_url"),
             python_package=str(payload.get("python_package", DEFAULT_PYTHON_PACKAGE)),
             python_version=str(payload.get("python_version", DEFAULT_PYTHON_VERSION)),
             sharp_source_url=str(payload.get("sharp_source_url", DEFAULT_SHARP_SOURCE_URL)),
+            sharp_source_sha256=payload.get("sharp_source_sha256"),
             sharp_repo_url=str(payload.get("sharp_repo_url", DEFAULT_SHARP_REPO_URL)),
             sharp_repo_ref=str(payload.get("sharp_repo_ref", DEFAULT_SHARP_REPO_REF)),
             model_url=str(payload.get("model_url", DEFAULT_MODEL_URL)),
+            model_sha256=payload.get("model_sha256"),
             blender_addon_url=payload.get("blender_addon_url"),
+            blender_addon_sha256=payload.get("blender_addon_sha256"),
             release_repository=str(payload.get("release_repository", DEFAULT_RELEASE_REPOSITORY)),
             release_version=str(payload.get("release_version", DEFAULT_RELEASE_VERSION)),
             studio_path=str(payload.get("studio_path", "/studio")),
@@ -153,7 +166,12 @@ class BlenderAddonDownloadService:
 
         partial = destination.with_suffix(destination.suffix + ".download")
         partial.unlink(missing_ok=True)
-        download_to_path(url, partial, progress_callback=progress_callback)
+        download_to_path(
+            url,
+            partial,
+            progress_callback=progress_callback,
+            expected_sha256=manifest.blender_addon_sha256,
+        )
         partial.replace(destination)
         return destination.resolve()
 
@@ -167,15 +185,23 @@ class CudaRuntimeService:
         python_exe = self._python_executable()
         marker_path = self.runtime_dir / CUDA_RUNTIME_MARKER
         marker = _load_json_file(marker_path) if marker_path.exists() else None
+        build_info = _load_json_file(self.runtime_dir / "build-info.json") or {}
+        torch_index_url = str(build_info.get("torch_index_url") or "")
+        standalone_cuda = (
+            os.name == "nt"
+            and (self.runtime_dir / "sharp-runtime" / "sharp-runtime.exe").exists()
+            and "/cu" in torch_index_url
+        )
         return {
             "available": os.name == "nt" and python_exe is not None,
-            "enabled": bool(marker and marker.get("torch_cuda")),
+            "enabled": bool(marker and marker.get("torch_cuda")) or standalone_cuda,
+            "preconfigured": standalone_cuda,
             "runtime_path": str(self.runtime_dir),
             "python": str(python_exe) if python_exe else None,
             "marker": str(marker_path),
             "torch_version": marker.get("torch_version") if marker else None,
             "torch_cuda": marker.get("torch_cuda") if marker else None,
-            "index_url": DEFAULT_PYTORCH_CUDA_INDEX_URL,
+            "index_url": torch_index_url or DEFAULT_PYTORCH_CUDA_INDEX_URL,
         }
 
     def enable_cuda(
@@ -291,10 +317,19 @@ class RuntimeInstallService:
             runtime_archive_url = manifest.runtime_archive_url
             if not runtime_archive_url:
                 raise RuntimeError("This build does not declare a runtime download URL.")
-            return self.install_from_url(runtime_archive_url, progress_callback=progress_callback)
+            return self.install_from_url(
+                runtime_archive_url,
+                progress_callback=progress_callback,
+                expected_sha256=manifest.runtime_archive_sha256,
+            )
         raise RuntimeError(f"Unsupported runtime install mode: {install_mode}")
 
-    def install_from_url(self, url: str, progress_callback: ProgressCallback | None = None) -> Path:
+    def install_from_url(
+        self,
+        url: str,
+        progress_callback: ProgressCallback | None = None,
+        expected_sha256: str | None = None,
+    ) -> Path:
         runtime_dir = self.root_dir / "runtime"
         staging_dir = self.root_dir / "runtime.installing"
         self.root_dir.mkdir(parents=True, exist_ok=True)
@@ -305,7 +340,12 @@ class RuntimeInstallService:
             extract_dir = temp_dir / "extract"
             extract_dir.mkdir(parents=True, exist_ok=True)
 
-            download_to_path(url, archive_path, progress_callback=progress_callback)
+            download_to_path(
+                url,
+                archive_path,
+                progress_callback=progress_callback,
+                expected_sha256=expected_sha256,
+            )
 
             with zipfile.ZipFile(archive_path) as archive:
                 _safe_extract_zip(archive, extract_dir)
@@ -390,7 +430,12 @@ class RuntimeInstallService:
 
                 self._status(status_callback, "Downloading pinned Apple SHARP source.", 45)
                 source_archive = temp_dir / "ml-sharp.zip"
-                download_to_path(manifest.sharp_source_url, source_archive, progress_callback=progress_callback)
+                download_to_path(
+                    manifest.sharp_source_url,
+                    source_archive,
+                    progress_callback=progress_callback,
+                    expected_sha256=manifest.sharp_source_sha256,
+                )
 
                 source_dir = temp_dir / "ml-sharp-source"
                 source_dir.mkdir(parents=True, exist_ok=True)
@@ -568,6 +613,19 @@ def _platform_slug() -> str:
     if os.name == "posix" and os.uname().sysname == "Darwin":
         return "macos"
     return "linux"
+
+
+def _bundled_release_manifest_path() -> Path | None:
+    if not getattr(sys, "frozen", False):
+        return None
+    executable = Path(sys.executable).resolve()
+    if sys.platform == "darwin":
+        if executable.parent.name != "MacOS" or executable.parent.parent.name != "Contents":
+            return None
+        candidate = executable.parent.parent / "Resources" / RELEASE_MANIFEST_FILE
+    else:
+        candidate = executable.parent / RELEASE_MANIFEST_FILE
+    return candidate.resolve() if candidate.exists() else None
 
 
 def _filename_from_url(url: str, fallback: str) -> str:

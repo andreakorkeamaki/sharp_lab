@@ -3,10 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from sharp_lab.config import SharpLabConfig
-from sharp_lab.discovery import ImageDiscoveryService
 from sharp_lab.downloads import DownloadTaskManager
-from sharp_lab.export import ExportManager
-from sharp_lab.pipeline import PreprocessingPipeline
+from sharp_lab.licensing import ModelLicenseService
 from sharp_lab.release import CudaRuntimeService, BlenderAddonDownloadService, ReleaseManifest, RuntimeInstallService
 from sharp_lab.sharp import SharpIntegrationService, SharpRunRecord
 
@@ -21,6 +19,7 @@ class SharpLabApplication:
         self.runtime_installer = RuntimeInstallService(config.base_dir)
         self.blender_addon_downloader = BlenderAddonDownloadService(config.base_dir)
         self.cuda_runtime = CudaRuntimeService(config.base_dir)
+        self.model_license = ModelLicenseService(config.base_dir)
         self.downloads = DownloadTaskManager()
         self.sharp_service = SharpIntegrationService(
             runs_dir=self.config.paths.runs,
@@ -29,34 +28,66 @@ class SharpLabApplication:
             default_device=self.config.sharp.default_device,
         )
 
-    def discover(self, source_dir: Path) -> int:
-        imported = ImageDiscoveryService(self.config.paths.imports).import_from(source_dir)
-        return len(imported)
-
-    def preprocess(self) -> int:
-        result = PreprocessingPipeline(self.config.paths.imports, self.config.paths.processed).run()
-        return len(result.processed_assets)
-
-    def export(self, name: str) -> Path:
-        return ExportManager(self.config.paths.processed, self.config.paths.exports).create_bundle(name)
-
-    def sharp_plan(self, bundle_dir: Path) -> dict[str, object]:
-        return self.sharp_service.plan_submission(bundle_dir)
-
     def sharp_predict(self, input_path: Path, device: str | None = None) -> SharpRunRecord:
+        self.model_license.require_acceptance()
         return self.sharp_service.predict(input_path, device=device)
+
+    def start_sharp_predict(self, input_path: Path, device: str | None = None) -> SharpRunRecord:
+        self.model_license.require_acceptance()
+        return self.sharp_service.start_predict(input_path, device=device)
 
     def sharp_runs(self) -> list[SharpRunRecord]:
         return self.sharp_service.list_runs()
+
+    def sharp_run(self, run_id: str) -> SharpRunRecord:
+        return self.sharp_service.get_run(run_id)
+
+    def cancel_sharp_run(self, run_id: str) -> SharpRunRecord:
+        return self.sharp_service.cancel_run(run_id)
+
+    def sharp_run_log(self, run_id: str, offset: int = 0) -> dict[str, object]:
+        return self.sharp_service.read_run_log(run_id, offset=offset)
 
     def sharp_decimate(
         self,
         run_id: str,
         filename: str,
         ratio: float,
+        strategy: str = "importance",
     ) -> tuple[SharpRunRecord, dict[str, object]]:
-        run, decimation = self.sharp_service.decimate_run(run_id, filename=filename, ratio=ratio)
+        run, decimation = self.sharp_service.decimate_run(
+            run_id,
+            filename=filename,
+            ratio=ratio,
+            strategy=strategy,
+        )
         return run, decimation.to_dict()
+
+    def sharp_transform(
+        self,
+        run_id: str,
+        filename: str,
+        rotation_degrees: tuple[float, float, float],
+    ) -> tuple[SharpRunRecord, dict[str, object]]:
+        run, transform = self.sharp_service.transform_run(
+            run_id,
+            filename=filename,
+            rotation_degrees=rotation_degrees,
+        )
+        return run, transform.to_dict()
+
+    def sharp_export_format(
+        self,
+        run_id: str,
+        filename: str,
+        output_format: str,
+    ) -> tuple[SharpRunRecord, dict[str, object]]:
+        run, export_record = self.sharp_service.export_run(
+            run_id,
+            filename=filename,
+            output_format=output_format,
+        )
+        return run, export_record.to_dict()
 
     def sharp_status(self) -> dict[str, object]:
         return self.sharp_service.installation_status()
@@ -86,12 +117,23 @@ class SharpLabApplication:
         return task.to_dict()
 
     def start_model_download(self) -> dict[str, object]:
+        self.model_license.require_acceptance()
         task = self.downloads.start(
             "model",
             start_message="Starting model download.",
-            worker=lambda reporter: self.sharp_service.download_default_checkpoint(progress_callback=reporter.download),
+            worker=lambda reporter: self.sharp_service.download_default_checkpoint(
+                url=self.release.model_url,
+                progress_callback=reporter.download,
+                expected_sha256=self.release.model_sha256,
+            ),
         )
         return task.to_dict()
+
+    def model_license_status(self) -> dict[str, object]:
+        return self.model_license.status().to_dict()
+
+    def accept_model_license(self) -> dict[str, object]:
+        return self.model_license.accept().to_dict()
 
     def start_blender_addon_download(self) -> dict[str, object]:
         task = self.downloads.start(

@@ -3,13 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>sharp_lab Lite</title>
+    <title>Sharp Lab Studio</title>
     <link rel="stylesheet" href="/assets/app.css" />
     <script type="importmap">
       {
         "imports": {
-          "three": "https://cdnjs.cloudflare.com/ajax/libs/three.js/0.178.0/three.module.js",
-          "@sparkjsdev/spark": "https://sparkjs.dev/releases/spark/0.1.10/spark.module.js"
+          "three": "/assets/vendor/three/three.module.js",
+          "@sparkjsdev/spark": "/assets/vendor/spark/spark.module.js"
         }
       }
     </script>
@@ -17,9 +17,9 @@
   <body>
     <div class="app-shell">
       <aside class="sidebar" aria-label="Sharp Lab sections">
-        <a class="brand" href="/studio" aria-label="Sharp Lab Lite">
+        <a class="brand" href="/studio" aria-label="Sharp Lab">
           <span class="brand-mark">S</span>
-          <span class="brand-copy">SHARP_LAB <small>LITE</small></span>
+          <span class="brand-copy">SHARP_LAB <small>STUDIO</small></span>
         </a>
 
         <nav class="side-nav" aria-label="Workspace views">
@@ -42,8 +42,8 @@
         </nav>
 
         <div class="sidebar-footer">
-          <p class="footer-title">SHARP_LAB LITE</p>
-          <p class="footer-version">v0.1.17</p>
+          <p class="footer-title">SHARP_LAB STUDIO</p>
+          <p id="footer-version" class="footer-version">local</p>
           <div class="mini-status">
             <span>Runtime</span>
             <strong id="sharp-status">-</strong>
@@ -64,8 +64,6 @@
             <button type="button" id="open-setup" class="nav-chip nav-chip-secondary">System</button>
           </nav>
           <div class="top-actions" aria-label="System actions">
-            <button type="button" class="icon-button" aria-label="Theme">☼</button>
-            <button type="button" class="icon-button" aria-label="More">•••</button>
             <span class="status-dot" aria-hidden="true"></span>
           </div>
         </header>
@@ -78,7 +76,7 @@
                 <h1>Create a new run</h1>
                 <p class="lede">Generate 3D splats from an image or folder.</p>
 
-                <label class="drop-zone" for="input-path">
+                <label id="input-drop-zone" class="drop-zone" for="input-path">
                   <span class="drop-plus">+</span>
                   <span>Paste, type, or drag an input path</span>
                   <small>image or folder</small>
@@ -87,28 +85,17 @@
                 <label class="field-label" for="input-path">Input path</label>
                 <div class="input-with-action">
                   <input id="input-path" type="text" placeholder="/Users/andrea/Desktop/applesharp" spellcheck="false" />
-                  <button type="button" class="icon-button field-button" aria-label="Browse input">□</button>
+                  <button id="browse-input" type="button" class="icon-button field-button" aria-label="Choose image">□</button>
+                  <input id="file-input" type="file" accept=".jpg,.jpeg,.png,.heic,.heif,.tif,.tiff,.webp" hidden />
                 </div>
 
-                <div class="form-grid">
-                  <div>
-                    <label class="field-label" for="device">Device</label>
-                    <select id="device">
-                      <option value="">Default (Auto)</option>
-                      <option value="cpu">CPU</option>
-                      <option value="mps">MPS</option>
-                      <option value="cuda">CUDA</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label class="field-label" for="quality-preset">Quality preset</label>
-                    <select id="quality-preset">
-                      <option>Balanced</option>
-                      <option>Fast preview</option>
-                      <option>High detail</option>
-                    </select>
-                  </div>
-                </div>
+                <label class="field-label" for="device">Device</label>
+                <select id="device">
+                  <option value="">Auto (CUDA → MPS → CPU)</option>
+                  <option value="cpu">CPU</option>
+                  <option value="mps">MPS</option>
+                  <option value="cuda">CUDA</option>
+                </select>
 
                 <div class="primary-action-row">
                   <button id="run-button" type="button">→ Start sharp run</button>
@@ -156,7 +143,7 @@
                     </div>
                     <div>
                       <dt>Progress</dt>
-                      <dd><span>0%</span><span class="progress-track"><span id="progress-bar" class="progress-bar"></span></span></dd>
+                      <dd><span id="processing-progress">Idle</span><span class="progress-track"><span id="progress-bar" class="progress-bar"></span></span></dd>
                     </div>
                     <div>
                       <dt>Elapsed time</dt>
@@ -167,6 +154,13 @@
                       <dd id="workspace-path">-</dd>
                     </div>
                   </dl>
+                  <div class="run-control-row">
+                    <button id="cancel-run" type="button" class="secondary" hidden>Cancel run</button>
+                  </div>
+                  <details class="run-log-panel">
+                    <summary>Live log</summary>
+                    <pre id="run-log" aria-live="polite">No active run.</pre>
+                  </details>
                 </section>
               </aside>
             </div>
@@ -282,7 +276,9 @@
                     </div>
                   </div>
                   <div class="button-stack">
+                    <button id="save-oriented-ply" type="button">Save Oriented Copy</button>
                     <button id="download-ply" type="button">Download PLY</button>
+                    <button id="export-splat" type="button" class="secondary">Export .splat</button>
                     <button id="copy-output-path" type="button" class="secondary">Copy Path</button>
                   </div>
                 </section>

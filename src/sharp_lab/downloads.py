@@ -2,32 +2,56 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import hashlib
 import os
 from pathlib import Path
 import shutil
 import ssl
 import subprocess
 import threading
-from typing import Callable
+from typing import Callable, Optional
 from urllib.error import URLError
 from urllib.request import urlopen
 
 CHUNK_SIZE = 1024 * 1024
 
-ProgressCallback = Callable[[int, int | None], None]
+ProgressCallback = Callable[[int, Optional[int]], None]
 
 
-def download_to_path(url: str, destination: Path, progress_callback: ProgressCallback | None = None) -> None:
+def download_to_path(
+    url: str,
+    destination: Path,
+    progress_callback: ProgressCallback | None = None,
+    expected_sha256: str | None = None,
+) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         _download_with_urllib(url, destination, progress_callback=progress_callback)
-        return
     except Exception as exc:
         destination.unlink(missing_ok=True)
         if not _is_windows() or not _is_ssl_verification_error(exc):
             raise
+        _download_with_windows_fallback(url, destination, progress_callback=progress_callback)
 
-    _download_with_windows_fallback(url, destination, progress_callback=progress_callback)
+    if expected_sha256:
+        actual_sha256 = sha256_path(destination)
+        normalized_expected = expected_sha256.strip().lower()
+        if actual_sha256 != normalized_expected:
+            destination.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"SHA-256 mismatch for {url}: expected {normalized_expected}, received {actual_sha256}."
+            )
+
+
+def sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _download_with_urllib(url: str, destination: Path, progress_callback: ProgressCallback | None = None) -> None:

@@ -1,214 +1,283 @@
-name: release
+name: quality-and-release
 
 on:
+  pull_request:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build-python-packages:
+  quality:
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.11", "3.12"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Sharp Lab
+        run: python -m pip install .
+      - name: Run Python tests
+        run: python -m unittest discover -s tests -v
+      - name: Compile Python sources
+        run: python -m compileall -q src scripts blender_addon
+      - name: Validate browser modules
+        run: |
+          node --check src/sharp_lab/ui/static/app.js
+          node --check src/sharp_lab/ui/static/setup.js
+          node --check src/sharp_lab/ui/static/blender-addon.js
+      - name: Verify Studio is fully offline
+        run: |
+          if grep -R -nE 'https://(cdnjs|cdn\.jsdelivr|sparkjs\.dev)' src/sharp_lab/ui/static/index.html src/sharp_lab/ui/static/app.js; then
+            echo "Studio still contains runtime CDN imports"
+            exit 1
+          fi
 
+  build-python-packages:
+    needs: quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
       - name: Build wheel and sdist
         run: |
           python -m pip install --upgrade pip
           python -m pip install .[release]
           python -m build
-
-      - name: Upload python packages
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: python-packages
           path: dist/*
 
   build-standalone:
-    needs: build-python-packages
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    needs: [quality, build-python-packages]
+    env:
+      MACOS_SIGNING_ENABLED: ${{ secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' && secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
+      WINDOWS_SIGNING_ENABLED: ${{ secrets.WINDOWS_CERTIFICATE_PFX != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            platform_slug: macos
-          - os: windows-latest
-            platform_slug: windows
+          - os: macos-15
+            os_name: macos
+            platform_slug: macos-arm64
+            build_addon: true
+            addon_slug: macos
+          - os: windows-2025
+            os_name: windows
+            platform_slug: windows-x64
+            build_addon: true
+            addon_slug: windows
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Build standalone executable
+      - name: Install release toolchain
         shell: bash
         run: |
           python -m pip install --upgrade pip
           python -m pip install .[release]
-          if [ ! -d runtime ]; then
-            python scripts/build_ml_sharp_runtime.py --runtime-dir runtime
+      - name: Build portable Apple SHARP runtime
+        shell: bash
+        env:
+          OS_NAME: ${{ matrix.os_name }}
+        run: |
+          EXTRA_ARGS=()
+          if [ "$OS_NAME" = "windows" ]; then
+            EXTRA_ARGS+=(--torch-index-url https://download.pytorch.org/whl/cu128)
           fi
-          pyinstaller sharp_lab.spec --noconfirm --clean
-
-      - name: Prepare Blender add-on bundle (macOS)
-        if: matrix.platform_slug == 'macos'
+          python scripts/build_ml_sharp_runtime.py --runtime-dir runtime "${EXTRA_ARGS[@]}"
+      - name: Build Sharp Lab desktop application
+        shell: bash
+        run: pyinstaller sharp_lab.spec --noconfirm --clean
+      - name: Import Apple certificate and sign SHARP runtime
+        if: startsWith(github.ref, 'refs/tags/') && matrix.os_name == 'macos' && env.MACOS_SIGNING_ENABLED == 'true'
         shell: bash
         env:
-          GITHUB_REF_NAME: ${{ github.ref_name }}
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: |
-          python scripts/build_blender_addon.py \
-            --no-runtime-template \
-            --output "dist/sharp-lab-blender-addon-macos-${GITHUB_REF_NAME}.zip"
+          echo "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security create-keychain -p actions "$RUNNER_TEMP/sharp-lab.keychain-db"
+          security set-keychain-settings -lut 21600 "$RUNNER_TEMP/sharp-lab.keychain-db"
+          security unlock-keychain -p actions "$RUNNER_TEMP/sharp-lab.keychain-db"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$RUNNER_TEMP/sharp-lab.keychain-db" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security list-keychain -d user -s "$RUNNER_TEMP/sharp-lab.keychain-db"
+          IDENTITY=$(security find-identity -v -p codesigning "$RUNNER_TEMP/sharp-lab.keychain-db" | awk 'NR==1 {print $2}')
+          find runtime/sharp-runtime -type f \( -name '*.dylib' -o -name '*.so' -o -perm -111 \) -print0 | while IFS= read -r -d '' FILE; do
+            codesign --force --options runtime --timestamp --sign "$IDENTITY" "$FILE"
+          done
+          codesign --verify --strict --verbose=2 runtime/sharp-runtime/sharp-runtime
 
-      - name: Prepare Blender add-on bundle (Windows)
-        if: matrix.platform_slug == 'windows'
+      - name: Ad-hoc sign SHARP runtime for unsigned preview
+        if: startsWith(github.ref, 'refs/tags/') && matrix.os_name == 'macos' && env.MACOS_SIGNING_ENABLED != 'true'
         shell: bash
-        env:
-          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
-          curl -fsSL -o dist/python.3.11.9.nupkg \
-            https://globalcdn.nuget.org/packages/python.3.11.9.nupkg
-          python scripts/build_blender_addon_windows.py \
-            --runtime-dir runtime \
-            --python-nupkg dist/python.3.11.9.nupkg \
-            --output "dist/sharp-lab-blender-addon-windows-${GITHUB_REF_NAME}.zip"
+          find runtime/sharp-runtime -type f \( -name '*.dylib' -o -name '*.so' -o -perm -111 \) -print0 | while IFS= read -r -d '' FILE; do
+            codesign --force --sign - "$FILE"
+          done
+          codesign --verify --strict --verbose=2 runtime/sharp-runtime/sharp-runtime
 
-      - name: Archive standalone build
+      - name: Sign Windows app and SHARP runtime
+        if: startsWith(github.ref, 'refs/tags/') && matrix.os_name == 'windows' && env.WINDOWS_SIGNING_ENABLED == 'true'
+        shell: pwsh
+        env:
+          CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $certificatePath = Join-Path $env:RUNNER_TEMP "sharp-lab.pfx"
+          [IO.File]::WriteAllBytes($certificatePath, [Convert]::FromBase64String($env:CERTIFICATE))
+          & signtool sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /f $certificatePath /p $env:CERTIFICATE_PASSWORD "dist\Sharp Lab.exe"
+          & signtool sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /f $certificatePath /p $env:CERTIFICATE_PASSWORD "runtime\sharp-runtime\sharp-runtime.exe"
+          & signtool verify /pa /v "dist\Sharp Lab.exe"
+          & signtool verify /pa /v "runtime\sharp-runtime\sharp-runtime.exe"
+
+      - name: Build Blender add-on
+        if: matrix.build_addon
         shell: bash
         env:
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-          GITHUB_REF_TYPE: ${{ github.ref_type }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
+          ADDON_SLUG: ${{ matrix.addon_slug }}
+          REF_NAME: ${{ github.ref_name }}
+          OS_NAME: ${{ matrix.os_name }}
+        run: |
+          if [ "$OS_NAME" = "windows" ]; then
+            python scripts/build_blender_addon_windows.py \
+              --runtime-dir runtime \
+              --output "dist/sharp-lab-blender-addon-${ADDON_SLUG}-${REF_NAME}.zip"
+          else
+            python scripts/build_blender_addon.py \
+              --runtime-dir runtime \
+              --output "dist/sharp-lab-blender-addon-${ADDON_SLUG}-${REF_NAME}.zip"
+          fi
+
+      - name: Prepare macOS app contents before code signing
+        if: matrix.os_name == 'macos'
+        shell: bash
+        env:
           PLATFORM_SLUG: ${{ matrix.platform_slug }}
+          ADDON_SLUG: ${{ matrix.addon_slug }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          python - <<'PY'
-          import json
-          import os
-          import shutil
-          import zipfile
-          from pathlib import Path
+          python scripts/build_release_archives.py \
+            --platform-slug "$PLATFORM_SLUG" \
+            --os-name macos \
+            --ref-name "$REF_NAME" \
+            --ref-type "$REF_TYPE" \
+            --repository "$REPOSITORY" \
+            --blender-addon "dist/sharp-lab-blender-addon-${ADDON_SLUG}-${REF_NAME}.zip" \
+            --prepare-app
 
-          dist_dir = Path("dist")
-          executable_name = "Sharp Lab.exe" if (dist_dir / "Sharp Lab.exe").exists() else "Sharp Lab"
-          source = dist_dir / executable_name
-          runtime_dir = Path("runtime")
-          platform_slug = os.environ["PLATFORM_SLUG"]
-          ref_name = os.environ["GITHUB_REF_NAME"]
-          ref_type = os.environ["GITHUB_REF_TYPE"]
-          repository = os.environ["GITHUB_REPOSITORY"]
+      - name: Sign and notarize prepared macOS app
+        if: startsWith(github.ref, 'refs/tags/') && matrix.os_name == 'macos' && env.MACOS_SIGNING_ENABLED == 'true'
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          IDENTITY=$(security find-identity -v -p codesigning "$RUNNER_TEMP/sharp-lab.keychain-db" | awk 'NR==1 {print $2}')
+          codesign --deep --force --options runtime --timestamp --sign "$IDENTITY" "dist/Sharp Lab.app"
+          codesign --verify --deep --strict --verbose=2 "dist/Sharp Lab.app"
+          ditto -c -k --sequesterRsrc --keepParent "dist/Sharp Lab.app" "$RUNNER_TEMP/Sharp-Lab-notarization.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/Sharp-Lab-notarization.zip" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple "dist/Sharp Lab.app"
+          xcrun stapler validate "dist/Sharp Lab.app"
+          xcrun notarytool submit "dist/sharp-lab-runtime-${{ matrix.platform_slug }}-${{ github.ref_name }}.zip" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+          xcrun notarytool submit "dist/sharp-lab-blender-addon-${{ matrix.addon_slug }}-${{ github.ref_name }}.zip" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
 
-          full_asset_name = f"sharp-lab-{platform_slug}-{ref_name}"
-          lite_asset_name = f"sharp-lab-{platform_slug}-lite-{ref_name}"
-          runtime_asset_name = f"sharp-lab-runtime-{platform_slug}-{ref_name}"
-          blender_addon_asset_name = f"sharp-lab-blender-addon-{platform_slug}-{ref_name}"
-          runtime_download_url = None
-          blender_addon_download_url = None
-          if ref_type == "tag":
-              runtime_download_url = f"https://github.com/{repository}/releases/download/{ref_name}/{runtime_asset_name}.zip"
-              blender_addon_download_url = f"https://github.com/{repository}/releases/download/{ref_name}/{blender_addon_asset_name}.zip"
+      - name: Ad-hoc sign prepared macOS app for unsigned preview
+        if: startsWith(github.ref, 'refs/tags/') && matrix.os_name == 'macos' && env.MACOS_SIGNING_ENABLED != 'true'
+        shell: bash
+        run: |
+          codesign --deep --force --sign - "dist/Sharp Lab.app"
+          codesign --verify --deep --strict --verbose=2 "dist/Sharp Lab.app"
 
-          def write_manifest(root: Path, build_flavor: str) -> None:
-              runtime_install_mode = "archive"
-              runtime_archive = runtime_download_url
-              python_nuget_url = None
-              if build_flavor == "lite" and platform_slug == "windows":
-                  runtime_install_mode = "windows-local"
-                  runtime_archive = None
-                  python_nuget_url = "https://aka.ms/nugetclidl"
-              payload = {
-                  "build_flavor": build_flavor,
-                  "runtime_install_mode": runtime_install_mode,
-                  "runtime_archive_url": runtime_archive,
-                  "python_nuget_url": python_nuget_url,
-                  "python_package": "python",
-                  "python_version": "3.11.9",
-                  "sharp_source_url": "https://github.com/apple/ml-sharp/archive/1eaa046834b81852261262b41b0919f5c1efdd2e.zip",
-                  "sharp_repo_url": "https://github.com/apple/ml-sharp.git",
-                  "sharp_repo_ref": "1eaa046834b81852261262b41b0919f5c1efdd2e",
-                  "model_url": "https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh.pt",
-                  "blender_addon_url": blender_addon_download_url,
-                  "release_repository": repository,
-                  "release_version": ref_name,
-                  "studio_path": "/studio",
-                  "setup_path": "/setup",
-              }
-              (root / "sharp_lab.release.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
-          def populate_common_files(root: Path) -> None:
-              root.mkdir(parents=True, exist_ok=True)
-              shutil.copy2(source, root / source.name)
-              for filename in ("README.md", "sharp_lab.example.json"):
-                  path = Path(filename)
-                  if path.exists():
-                      shutil.copy2(path, root / path.name)
-
-          def make_archive(asset_name: str, include_runtime: bool, build_flavor: str) -> None:
-              release_root = dist_dir / asset_name
-              archive = dist_dir / f"{asset_name}.zip"
-              if release_root.exists():
-                  shutil.rmtree(release_root)
-              populate_common_files(release_root)
-              if include_runtime and runtime_dir.exists():
-                  shutil.copytree(runtime_dir, release_root / "runtime")
-              write_manifest(release_root, build_flavor)
-
-              with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as handle:
-                  for path in release_root.rglob("*"):
-                      if path.is_file():
-                          handle.write(path, arcname=path.relative_to(dist_dir))
-              print(f"created {archive}")
-
-          make_archive(full_asset_name, include_runtime=True, build_flavor="full")
-          make_archive(lite_asset_name, include_runtime=False, build_flavor="lite")
-
-          runtime_root = dist_dir / runtime_asset_name
-          runtime_archive = dist_dir / f"{runtime_asset_name}.zip"
-          if runtime_root.exists():
-              shutil.rmtree(runtime_root)
-          runtime_root.mkdir(parents=True)
-          if runtime_dir.exists():
-              shutil.copytree(runtime_dir, runtime_root / "runtime")
-          with zipfile.ZipFile(runtime_archive, "w", compression=zipfile.ZIP_DEFLATED) as handle:
-              for path in runtime_root.rglob("*"):
-                  if path.is_file():
-                      handle.write(path, arcname=path.relative_to(runtime_root))
-          print(f"created {runtime_archive}")
-          PY
-
-      - name: Upload standalone artifact
-        uses: actions/upload-artifact@v4
+      - name: Build release archives and checksums
+        shell: bash
+        env:
+          PLATFORM_SLUG: ${{ matrix.platform_slug }}
+          OS_NAME: ${{ matrix.os_name }}
+          ADDON_SLUG: ${{ matrix.addon_slug }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          ADDON_ARGS=()
+          ADDON_PATH="dist/sharp-lab-blender-addon-${ADDON_SLUG}-${REF_NAME}.zip"
+          if [ -f "$ADDON_PATH" ]; then
+            ADDON_ARGS+=(--blender-addon "$ADDON_PATH")
+          fi
+          if [ "$OS_NAME" = "macos" ]; then
+            ADDON_ARGS+=(--package-only)
+          fi
+          python scripts/build_release_archives.py \
+            --platform-slug "$PLATFORM_SLUG" \
+            --os-name "$OS_NAME" \
+            --ref-name "$REF_NAME" \
+            --ref-type "$REF_TYPE" \
+            --repository "$REPOSITORY" \
+            "${ADDON_ARGS[@]}"
+      - name: Smoke-test moved release archive
+        shell: bash
+        env:
+          PLATFORM_SLUG: ${{ matrix.platform_slug }}
+          OS_NAME: ${{ matrix.os_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python scripts/smoke_test_release.py \
+            "dist/sharp-lab-${PLATFORM_SLUG}-${REF_NAME}.zip" --os-name "$OS_NAME" --expect-runtime
+      - uses: actions/upload-artifact@v4
         with:
           name: sharp-lab-${{ matrix.platform_slug }}-bundles
           path: |
             dist/sharp-lab-${{ matrix.platform_slug }}-${{ github.ref_name }}.zip
-            dist/sharp-lab-${{ matrix.platform_slug }}-lite-${{ github.ref_name }}.zip
             dist/sharp-lab-runtime-${{ matrix.platform_slug }}-${{ github.ref_name }}.zip
-            dist/sharp-lab-blender-addon-${{ matrix.platform_slug }}-${{ github.ref_name }}.zip
+            dist/sharp-lab-runtime-${{ matrix.platform_slug }}-${{ github.ref_name }}-sbom.cdx.json
+            dist/sharp-lab-blender-addon-${{ matrix.addon_slug }}-${{ github.ref_name }}.zip
+            dist/SHA256SUMS-${{ matrix.platform_slug }}.txt
+          if-no-files-found: error
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs:
-      - build-python-packages
-      - build-standalone
+    needs: [build-python-packages, build-standalone]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download built artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
-
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v2
         with:
-          files: |
-            release-artifacts/python-packages/*
-            release-artifacts/sharp-lab-macos-bundles/*
-            release-artifacts/sharp-lab-windows-bundles/*
+          body: |
+            ## Recommended downloads
+
+            - Apple Silicon Mac: `sharp-lab-macos-arm64-${{ github.ref_name }}.zip`
+            - Windows 64-bit: `sharp-lab-windows-x64-${{ github.ref_name }}.zip`
+
+            Runtime-only, Python, and Blender packages are advanced downloads. Intel Macs are not supported by the pinned Apple SHARP/PyTorch 2.8 runtime.
+
+            The Apple SHARP model is governed by Apple's separate non-commercial research license. Sharp Lab displays that license before downloading the model.
+
+            If repository signing secrets were not configured for this build, macOS uses an ad-hoc signature and Windows is unsigned. In that case macOS Gatekeeper or Windows SmartScreen may require explicit confirmation before first launch.
+          files: release-artifacts/**/*

@@ -1,15 +1,43 @@
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from sharp_lab.config import SharpLabConfig
+import sharp_lab.config as config_module
 
 
 class ConfigTests(unittest.TestCase):
+    def test_frozen_windows_uses_user_data_and_bundled_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            distribution = root / "distribution"
+            runtime = distribution / "runtime"
+            runtime.mkdir(parents=True)
+            executable = distribution / "Sharp Lab.exe"
+            executable.write_bytes(b"app")
+            launcher = runtime / "run-sharp.cmd"
+            launcher.write_text("@echo off\n", encoding="utf-8")
+            local_app_data = root / "local-app-data"
+            fake_os = SimpleNamespace(name="nt", environ={"LOCALAPPDATA": str(local_app_data)})
+
+            with mock.patch.object(config_module, "os", fake_os):
+                with mock.patch.object(config_module.sys, "platform", "win32"):
+                    with mock.patch.object(config_module.sys, "executable", str(executable)):
+                        with mock.patch.object(config_module.sys, "frozen", True, create=True):
+                            config = SharpLabConfig.default()
+
+            self.assertEqual(config.base_dir, (local_app_data / "Sharp Lab").resolve())
+            self.assertEqual(config.sharp.executable, launcher.resolve())
+            self.assertEqual(
+                config.sharp.checkpoint,
+                (local_app_data / "Sharp Lab" / "models" / "sharp_2572gikvuh.pt").resolve(),
+            )
+
     def test_default_config_uses_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             tmp_path = Path(temp_dir)

@@ -3,15 +3,15 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>sharp_lab Lite System</title>
+    <title>Sharp Lab System</title>
     <link rel="stylesheet" href="/assets/setup.css" />
   </head>
   <body>
     <main class="setup-shell">
       <aside class="system-rail">
-        <a class="brand" href="/studio" aria-label="Sharp Lab Lite">
+        <a class="brand" href="/studio" aria-label="Sharp Lab">
           <span class="brand-mark">S</span>
-          <span>SHARP_LAB <small>LITE</small></span>
+          <span>SHARP_LAB <small>STUDIO</small></span>
         </a>
         <div class="rail-copy">
           <p class="eyebrow">System</p>
@@ -60,6 +60,14 @@
               <p id="model-status" class="step-status">Waiting</p>
               <button id="download-model" type="button" class="secondary">Download Model</button>
             </div>
+            <label class="license-consent" for="accept-model-license">
+              <input id="accept-model-license" type="checkbox" />
+              <span>
+                I have read and accept the
+                <a id="model-license-link" href="#" target="_blank" rel="noopener">Apple model license</a>.
+                I understand that the model is restricted to non-commercial research use.
+              </span>
+            </label>
             <div id="model-progress-block" class="progress-block is-hidden">
               <div class="progress-track" aria-hidden="true"><div id="model-progress-bar" class="progress-bar"></div></div>
               <p id="model-progress-text" class="hint">No model download in progress.</p>
@@ -86,7 +94,7 @@
             <div class="step-copy">
               <p class="step-number">04</p>
               <h3 id="blender-title">Blender add-on</h3>
-              <p id="blender-hint" class="hint">Save the Blender add-on zip next to this Sharp Lab app.</p>
+              <p id="blender-hint" class="hint">Save the Blender add-on zip in Sharp Lab’s local downloads folder.</p>
             </div>
             <div class="step-action">
               <p id="blender-status" class="step-status">Checking</p>

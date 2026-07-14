@@ -22,6 +22,8 @@ const modelProgressBlock = document.getElementById("model-progress-block");
 const modelProgressBar = document.getElementById("model-progress-bar");
 const modelProgressText = document.getElementById("model-progress-text");
 const downloadModelButton = document.getElementById("download-model");
+const acceptModelLicenseCheckbox = document.getElementById("accept-model-license");
+const modelLicenseLink = document.getElementById("model-license-link");
 
 const cudaStep = document.getElementById("cuda-step");
 const cudaStatus = document.getElementById("cuda-status");
@@ -127,13 +129,18 @@ function renderTask(task, progressBlock, progressBar, progressText, idleText) {
 
 function applyStatus(payload) {
   currentConfig = payload;
-  const { sharp, release, blender_addon: blenderAddon, cuda } = payload;
+  const { sharp, release, blender_addon: blenderAddon, cuda, model_license: modelLicense } = payload;
   const isComplete = sharp.runtime_ready && sharp.checkpoint_exists;
   const canInstallRuntime = Boolean(release.can_download_runtime);
   const canEnableCuda = Boolean(cuda?.available);
   const cudaEnabled = Boolean(cuda?.enabled);
   const canDownloadBlenderAddon = Boolean(blenderAddon?.available);
   const blenderAddonDownloaded = Boolean(blenderAddon?.downloaded);
+  const modelLicenseAccepted = Boolean(modelLicense?.accepted);
+
+  modelLicenseLink.href = modelLicense?.url || "#";
+  acceptModelLicenseCheckbox.checked = modelLicenseAccepted;
+  acceptModelLicenseCheckbox.disabled = modelLicenseAccepted;
 
   workspacePath.textContent = payload.workspace;
   setupShell?.classList.toggle("is-complete", isComplete);
@@ -141,7 +148,7 @@ function applyStatus(payload) {
   heroHint.textContent = !canInstallRuntime
     ? "This build expects an existing local SHARP runtime or a manually bundled runtime folder."
     : release.runtime_install_mode === "windows-local"
-      ? "This build installs Python and SHARP locally inside the app folder, then unlocks the studio."
+      ? "This build installs Python and SHARP in Sharp Lab’s writable local data folder, then unlocks the studio."
       : "This build installs only the runtime and model pieces needed on this machine.";
 
   installRuntimeButton.textContent = sharp.runtime_ready
@@ -154,7 +161,7 @@ function applyStatus(payload) {
   downloadBlenderAddonButton.textContent = blenderAddonDownloaded ? "Add-on Downloaded" : "Open Download Page";
 
   installRuntimeButton.disabled = sharp.runtime_ready || !canInstallRuntime;
-  downloadModelButton.disabled = !sharp.runtime_ready || sharp.checkpoint_exists;
+  downloadModelButton.disabled = !sharp.runtime_ready || sharp.checkpoint_exists || !modelLicenseAccepted;
   enableCudaButton.disabled = !sharp.runtime_ready || !canEnableCuda || cudaEnabled;
   downloadBlenderAddonButton.disabled = !canDownloadBlenderAddon || blenderAddonDownloaded;
   openStudioButton.disabled = !sharp.runtime_ready;
@@ -166,9 +173,15 @@ function applyStatus(payload) {
       ? "No runtime installer is bundled with this build. Add runtime/run-sharp here or point the config at an existing SHARP install."
       : release.runtime_install_mode === "windows-local"
         ? "The app will download Python, install SHARP locally, and validate the runtime here."
-        : "Install the runtime into this app folder before continuing.";
+        : "Install the runtime into Sharp Lab’s local data folder before continuing.";
 
-  modelStatus.textContent = sharp.checkpoint_exists ? "Installed" : sharp.runtime_ready ? "Optional" : "Waiting";
+  modelStatus.textContent = sharp.checkpoint_exists
+    ? "Installed"
+    : !modelLicenseAccepted
+      ? "License required"
+      : sharp.runtime_ready
+        ? "Optional"
+        : "Waiting";
   modelHint.textContent = sharp.checkpoint_exists
     ? `Model ready at ${sharp.checkpoint}.`
     : sharp.runtime_ready
@@ -213,7 +226,7 @@ function applyStatus(payload) {
       canInstallRuntime
         ? (release.runtime_install_mode === "windows-local"
             ? "On Windows Lite this includes local Python setup, SHARP install, and validation before the studio opens."
-            : "The runtime will be downloaded into the app folder so the initial build stays smaller.")
+            : "The runtime will be downloaded into Sharp Lab’s writable local data folder.")
         : "After the runtime exists, refresh this page and the studio will unlock automatically.",
       "Step 1",
     );
@@ -379,7 +392,7 @@ function startPolling(kind) {
           task.detail || (
             currentConfig?.release?.runtime_install_mode === "windows-local"
               ? "The app is preparing local Python, installing SHARP, and validating the runtime."
-              : "The app is downloading the runtime into this folder."
+              : "The app is downloading the runtime into its writable local data folder."
           ),
           "Step 1",
         );
@@ -401,7 +414,7 @@ function startPolling(kind) {
         setActivity(
           "Downloading Blender add-on",
           task.message,
-          task.detail || "The Blender add-on zip is being saved next to this Sharp Lab app.",
+          task.detail || "The Blender add-on zip is being saved in Sharp Lab’s local downloads folder.",
           "Step 4",
         );
       }
@@ -472,6 +485,26 @@ async function downloadModel() {
   }
 }
 
+async function acceptModelLicense() {
+  if (!acceptModelLicenseCheckbox.checked) {
+    downloadModelButton.disabled = true;
+    return;
+  }
+
+  try {
+    const response = await fetch("/api/setup/accept-model-license", { method: "POST" });
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload.error || "Could not save the model license acceptance.");
+    }
+    await refreshStatus();
+  } catch (error) {
+    console.error(error);
+    acceptModelLicenseCheckbox.checked = false;
+    setActivity("License acceptance failed", error.message, "Check folder permissions and try again.", "Step 2");
+  }
+}
+
 async function enableCuda() {
   enableCudaButton.disabled = true;
   setActivity(
@@ -506,6 +539,7 @@ function openStudio() {
 
 installRuntimeButton.addEventListener("click", installRuntime);
 downloadModelButton.addEventListener("click", downloadModel);
+acceptModelLicenseCheckbox.addEventListener("change", acceptModelLicense);
 enableCudaButton.addEventListener("click", enableCuda);
 downloadBlenderAddonButton.addEventListener("click", openBlenderAddonPage);
 openStudioButton.addEventListener("click", openStudio);

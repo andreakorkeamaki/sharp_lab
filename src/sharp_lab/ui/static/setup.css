@@ -309,6 +309,29 @@ button:disabled {
   margin-top: -8px;
 }
 
+.license-consent {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 0.7rem;
+  align-items: flex-start;
+  margin-top: 0.35rem;
+  padding: 0.8rem 0.9rem;
+  border: 1px solid rgba(126, 163, 186, 0.2);
+  border-radius: 0.75rem;
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.license-consent input {
+  margin-top: 0.18rem;
+  accent-color: var(--accent);
+}
+
+.license-consent a {
+  color: var(--accent);
+}
+
 .progress-block.is-hidden {
   display: none;
 }

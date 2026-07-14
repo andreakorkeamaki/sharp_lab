@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
+import platform
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -35,10 +39,10 @@ from sharp_lab.sharp.integration import DEFAULT_MODEL_FILENAME, SharpIntegration
 bl_info = {
     "name": "Sharp Lab",
     "author": "Andrea Korkeamaki",
-    "version": (0, 1, 17),
+    "version": (0, 2, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Sharp Lab",
-    "description": "Run Apple SHARP from Blender and import the generated PLY into the scene.",
+    "description": "Run Apple SHARP and import preserved Gaussian attributes with an ellipsoid preview.",
     "category": "Import-Export",
 }
 
@@ -57,6 +61,29 @@ _MODEL_DOWNLOAD_STATE = {
 }
 
 _RELEASE_REPOSITORY = "andreakorkeamaki/sharp_lab"
+_MODEL_LICENSE_URL = (
+    "https://github.com/apple/ml-sharp/blob/"
+    "1eaa046834b81852261262b41b0919f5c1efdd2e/LICENSE_MODEL"
+)
+_SH_C0 = 0.28209479177387814
+_PLY_STRUCT_CODES = {
+    "char": "b",
+    "uchar": "B",
+    "int8": "b",
+    "uint8": "B",
+    "short": "h",
+    "ushort": "H",
+    "int16": "h",
+    "uint16": "H",
+    "int": "i",
+    "uint": "I",
+    "int32": "i",
+    "uint32": "I",
+    "float": "f",
+    "float32": "f",
+    "double": "d",
+    "float64": "d",
+}
 
 
 def _addon_name() -> str:
@@ -88,6 +115,17 @@ def _report_lines(message: str) -> list[str]:
 class _RunResult:
     run_id: str
     ply_path: Path
+
+
+@dataclass(frozen=True)
+class _GaussianPlyData:
+    count: int
+    positions: array
+    scales: array
+    rotations: array
+    eulers: array
+    colors: array
+    opacities: array
 
 
 def _set_model_download_state(**updates: object) -> None:
@@ -180,15 +218,15 @@ def _addon_version_tag() -> str:
 
 
 def _runtime_platform_slug() -> str:
-    return "windows" if os.name == "nt" else "macos"
+    if os.name == "nt":
+        return "windows-x64"
+    machine = platform.machine().lower()
+    return "macos-arm64" if machine in {"arm64", "aarch64"} else "macos-x64"
 
 
 def _release_runtime_archive_url() -> str:
     tag = _addon_version_tag()
     platform_slug = _runtime_platform_slug()
-    if platform_slug == "windows":
-        filename = f"sharp-lab-blender-addon-windows-{tag}.zip"
-        return f"https://github.com/{_RELEASE_REPOSITORY}/releases/download/{tag}/{filename}"
     filename = f"sharp-lab-runtime-{platform_slug}-{tag}.zip"
     return f"https://github.com/{_RELEASE_REPOSITORY}/releases/download/{tag}/{filename}"
 
@@ -252,6 +290,9 @@ def _install_runtime_from_release_archive(
 def _runtime_is_portable(runtime_dir: Path) -> bool:
     if os.name == "nt":
         launcher = runtime_dir / "run-sharp.cmd"
+        standalone = runtime_dir / "sharp-runtime" / "sharp-runtime.exe"
+        if launcher.exists() and standalone.exists():
+            return True
         python_exe = runtime_dir / "python" / "tools" / "python.exe"
         if not launcher.exists() or not python_exe.exists():
             return False
@@ -262,8 +303,8 @@ def _runtime_is_portable(runtime_dir: Path) -> bool:
         return r"%PYTHON_DIR%\tools\python.exe" in launcher_text
 
     launcher = runtime_dir / "run-sharp"
-    python_bin = runtime_dir / ".venv" / "bin" / "python"
-    return launcher.exists() and python_bin.exists()
+    standalone = runtime_dir / "sharp-runtime" / "sharp-runtime"
+    return launcher.exists() and standalone.exists()
 
 
 def _repair_posix_runtime_permissions(runtime_dir: Path) -> None:
@@ -274,11 +315,11 @@ def _repair_posix_runtime_permissions(runtime_dir: Path) -> None:
         if launcher.exists():
             launcher.chmod(0o755)
 
-    venv_bin_dir = runtime_dir / ".venv" / "bin"
-    if venv_bin_dir.exists():
-        for path in venv_bin_dir.iterdir():
-            if path.is_file():
-                path.chmod(0o755)
+    standalone_dir = runtime_dir / "sharp-runtime"
+    if standalone_dir.exists():
+        for path in standalone_dir.rglob("*"):
+            if path.is_file() and (path.name == "sharp-runtime" or path.suffix in {"", ".dylib", ".so"}):
+                path.chmod(path.stat().st_mode | 0o111)
 
 
 def _install_or_copy_runtime_template(
@@ -378,6 +419,11 @@ def _ensure_model_checkpoint(
         _set_setup_completed(prefs, True)
         return checkpoint.resolve()
 
+    if not prefs.accept_model_license:
+        raise RuntimeError(
+            "Accept the Apple SHARP non-commercial research model license in Add-on Preferences before downloading."
+        )
+
     checkpoint.parent.mkdir(parents=True, exist_ok=True)
     prefs.checkpoint_path = str(checkpoint)
     executable = _configured_runtime_path(prefs)
@@ -388,7 +434,241 @@ def _ensure_model_checkpoint(
     return downloaded
 
 
+def _read_gaussian_ply(filepath: Path) -> _GaussianPlyData | None:
+    with filepath.open("rb") as handle:
+        first_line = handle.readline()
+        if first_line.rstrip(b"\r\n") != b"ply":
+            raise RuntimeError(f"Not a valid PLY file: {filepath.name}")
+
+        format_name = ""
+        vertex_count = 0
+        current_element = ""
+        properties: list[tuple[str, str]] = []
+        while True:
+            raw_line = handle.readline()
+            if not raw_line:
+                raise RuntimeError("PLY header is truncated.")
+            line = raw_line.decode("ascii").strip()
+            parts = line.split()
+            if not parts:
+                continue
+            if parts[0] == "format" and len(parts) >= 2:
+                format_name = parts[1]
+            elif parts[0] == "element" and len(parts) == 3:
+                current_element = parts[1]
+                if current_element == "vertex":
+                    vertex_count = int(parts[2])
+            elif parts[0] == "property" and current_element == "vertex":
+                if len(parts) != 3 or parts[1] == "list":
+                    raise RuntimeError("Gaussian PLY list properties are not supported.")
+                properties.append((parts[1], parts[2]))
+            elif parts[0] == "end_header":
+                break
+
+        property_names = [name for _, name in properties]
+        required = {
+            "x", "y", "z",
+            "f_dc_0", "f_dc_1", "f_dc_2",
+            "opacity",
+            "scale_0", "scale_1", "scale_2",
+            "rot_0", "rot_1", "rot_2", "rot_3",
+        }
+        if not required.issubset(property_names):
+            return None
+        if vertex_count <= 0:
+            raise RuntimeError("Gaussian PLY contains no vertices.")
+
+        positions = array("f")
+        scales = array("f")
+        rotations = array("f")
+        eulers = array("f")
+        colors = array("f")
+        opacities = array("f")
+
+        def append_vertex(values: tuple[float, ...] | list[float]) -> None:
+            record = dict(zip(property_names, values))
+            x, y, z = (float(record[name]) for name in ("x", "y", "z"))
+            scale = tuple(math.exp(max(-20.0, min(20.0, float(record[f"scale_{index}"])))) for index in range(3))
+            quaternion = tuple(float(record[f"rot_{index}"]) for index in range(4))
+            quaternion = _normalize_quaternion(quaternion)
+            alpha = _sigmoid(float(record["opacity"]))
+            rgb = tuple(
+                max(0.0, min(1.0, 0.5 + _SH_C0 * float(record[f"f_dc_{index}"])))
+                for index in range(3)
+            )
+
+            positions.extend((x, y, z))
+            scales.extend(scale)
+            rotations.extend(quaternion)
+            eulers.extend(_quaternion_to_euler_xyz(quaternion))
+            colors.extend((*rgb, alpha))
+            opacities.append(alpha)
+
+        if format_name == "ascii":
+            for _ in range(vertex_count):
+                line = handle.readline()
+                if not line:
+                    raise RuntimeError("Gaussian PLY vertex data is truncated.")
+                values = [float(value) for value in line.split()]
+                if len(values) != len(properties):
+                    raise RuntimeError("Gaussian PLY vertex property count is invalid.")
+                append_vertex(values)
+        elif format_name in {"binary_little_endian", "binary_big_endian"}:
+            try:
+                codes = "".join(_PLY_STRUCT_CODES[data_type] for data_type, _ in properties)
+            except KeyError as exc:
+                raise RuntimeError(f"Unsupported Gaussian PLY scalar type: {exc.args[0]}") from exc
+            record_struct = struct.Struct(("<" if format_name == "binary_little_endian" else ">") + codes)
+            for _ in range(vertex_count):
+                payload = handle.read(record_struct.size)
+                if len(payload) != record_struct.size:
+                    raise RuntimeError("Gaussian PLY vertex data is truncated.")
+                append_vertex(record_struct.unpack(payload))
+        else:
+            raise RuntimeError(f"Unsupported PLY format: {format_name}")
+
+    return _GaussianPlyData(
+        count=vertex_count,
+        positions=positions,
+        scales=scales,
+        rotations=rotations,
+        eulers=eulers,
+        colors=colors,
+        opacities=opacities,
+    )
+
+
+def _normalize_quaternion(quaternion: tuple[float, ...]) -> tuple[float, float, float, float]:
+    magnitude = math.sqrt(sum(component * component for component in quaternion))
+    if magnitude <= 1e-12:
+        return (1.0, 0.0, 0.0, 0.0)
+    return tuple(component / magnitude for component in quaternion)  # type: ignore[return-value]
+
+
+def _quaternion_to_euler_xyz(quaternion: tuple[float, ...]) -> tuple[float, float, float]:
+    w, x, y, z = quaternion
+    sin_x = 2.0 * (w * x + y * z)
+    cos_x = 1.0 - 2.0 * (x * x + y * y)
+    angle_x = math.atan2(sin_x, cos_x)
+
+    sin_y = 2.0 * (w * y - z * x)
+    angle_y = math.copysign(math.pi / 2.0, sin_y) if abs(sin_y) >= 1.0 else math.asin(sin_y)
+
+    sin_z = 2.0 * (w * z + x * y)
+    cos_z = 1.0 - 2.0 * (y * y + z * z)
+    angle_z = math.atan2(sin_z, cos_z)
+    return angle_x, angle_y, angle_z
+
+
+def _sigmoid(value: float) -> float:
+    if value >= 0:
+        exponent = math.exp(-min(value, 60.0))
+        return 1.0 / (1.0 + exponent)
+    exponent = math.exp(max(value, -60.0))
+    return exponent / (1.0 + exponent)
+
+
+def _store_point_attribute(mesh, name: str, data_type: str, field: str, values: array) -> None:
+    attribute = mesh.attributes.new(name=name, type=data_type, domain="POINT")
+    attribute.data.foreach_set(field, values)
+
+
+def _create_gaussian_material(filepath: Path):
+    material = bpy.data.materials.new(name=f"{filepath.stem} Gaussian Material")
+    material.use_nodes = True
+    if hasattr(material, "surface_render_method"):
+        material.surface_render_method = "DITHERED"
+    elif hasattr(material, "blend_method"):
+        material.blend_method = "HASHED"
+
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    principled = next((node for node in nodes if node.type == "BSDF_PRINCIPLED"), None)
+    if principled is None:
+        principled = nodes.new("ShaderNodeBsdfPrincipled")
+    attribute = nodes.new("ShaderNodeAttribute")
+    attribute.attribute_name = "sharp_color"
+    links.new(attribute.outputs["Color"], principled.inputs["Base Color"])
+    if "Alpha" in principled.inputs:
+        links.new(attribute.outputs["Alpha"], principled.inputs["Alpha"])
+    if "Roughness" in principled.inputs:
+        principled.inputs["Roughness"].default_value = 0.65
+    return material
+
+
+def _create_gaussian_nodes(obj, material) -> None:
+    modifier = obj.modifiers.new(name="Sharp Gaussian Preview", type="NODES")
+    node_group = bpy.data.node_groups.new("Sharp Gaussian Preview", "GeometryNodeTree")
+    modifier.node_group = node_group
+    node_group.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    node_group.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+
+    nodes = node_group.nodes
+    links = node_group.links
+    group_input = nodes.new("NodeGroupInput")
+    group_output = nodes.new("NodeGroupOutput")
+    mesh_to_points = nodes.new("GeometryNodeMeshToPoints")
+    mesh_to_points.mode = "VERTICES"
+    mesh_to_points.inputs["Radius"].default_value = 1.0
+    ico_sphere = nodes.new("GeometryNodeMeshIcoSphere")
+    ico_sphere.inputs["Radius"].default_value = 1.0
+    ico_sphere.inputs["Subdivisions"].default_value = 1
+    set_material = nodes.new("GeometryNodeSetMaterial")
+    set_material.inputs["Material"].default_value = material
+    instance_on_points = nodes.new("GeometryNodeInstanceOnPoints")
+
+    scale_attribute = nodes.new("GeometryNodeInputNamedAttribute")
+    scale_attribute.data_type = "FLOAT_VECTOR"
+    scale_attribute.inputs["Name"].default_value = "sharp_scale"
+    rotation_attribute = nodes.new("GeometryNodeInputNamedAttribute")
+    rotation_attribute.data_type = "FLOAT_VECTOR"
+    rotation_attribute.inputs["Name"].default_value = "sharp_euler"
+
+    links.new(group_input.outputs["Geometry"], mesh_to_points.inputs["Mesh"])
+    links.new(mesh_to_points.outputs["Points"], instance_on_points.inputs["Points"])
+    links.new(ico_sphere.outputs["Mesh"], set_material.inputs["Geometry"])
+    links.new(set_material.outputs["Geometry"], instance_on_points.inputs["Instance"])
+    links.new(scale_attribute.outputs["Attribute"], instance_on_points.inputs["Scale"])
+    try:
+        euler_to_rotation = nodes.new("FunctionNodeEulerToRotation")
+    except RuntimeError:
+        euler_to_rotation = None
+    if euler_to_rotation is not None:
+        links.new(rotation_attribute.outputs["Attribute"], euler_to_rotation.inputs["Euler"])
+        links.new(euler_to_rotation.outputs["Rotation"], instance_on_points.inputs["Rotation"])
+    else:
+        links.new(rotation_attribute.outputs["Attribute"], instance_on_points.inputs["Rotation"])
+    links.new(instance_on_points.outputs["Instances"], group_output.inputs["Geometry"])
+
+
+def _create_gaussian_object(filepath: Path, data: _GaussianPlyData) -> None:
+    mesh = bpy.data.meshes.new(name=f"{filepath.stem} Gaussians")
+    mesh.vertices.add(data.count)
+    mesh.vertices.foreach_set("co", data.positions)
+    mesh.update()
+
+    _store_point_attribute(mesh, "sharp_scale", "FLOAT_VECTOR", "vector", data.scales)
+    _store_point_attribute(mesh, "sharp_rotation", "FLOAT_COLOR", "color", data.rotations)
+    _store_point_attribute(mesh, "sharp_euler", "FLOAT_VECTOR", "vector", data.eulers)
+    _store_point_attribute(mesh, "sharp_color", "FLOAT_COLOR", "color", data.colors)
+    _store_point_attribute(mesh, "sharp_opacity", "FLOAT", "value", data.opacities)
+
+    obj = bpy.data.objects.new(filepath.stem, mesh)
+    obj["sharp_lab_source"] = str(filepath.resolve())
+    obj["sharp_lab_gaussian_count"] = data.count
+    bpy.context.collection.objects.link(obj)
+    material = _create_gaussian_material(filepath)
+    _create_gaussian_nodes(obj, material)
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
+
 def _import_ply(filepath: Path) -> None:
+    gaussian_data = _read_gaussian_ply(filepath)
+    if gaussian_data is not None:
+        _create_gaussian_object(filepath, gaussian_data)
+        return
+
     if hasattr(bpy.ops.wm, "ply_import"):
         bpy.ops.wm.ply_import(filepath=str(filepath))
         return
@@ -434,11 +714,17 @@ class SharpLabAddonPreferences(AddonPreferences):
     default_device: EnumProperty(
         name="Device",
         items=(
+            ("auto", "Auto", "Let Apple SHARP select CUDA, MPS, or CPU"),
             ("cpu", "CPU", "Run SHARP on the CPU"),
             ("mps", "MPS", "Run SHARP on Apple Metal"),
             ("cuda", "CUDA", "Run SHARP on CUDA"),
         ),
-        default="cpu",
+        default="auto",
+    )
+    accept_model_license: BoolProperty(
+        name="Accept Apple Model License",
+        description="I accept the non-commercial research license for the Apple SHARP model",
+        default=False,
     )
     setup_completed: BoolProperty(
         name="Setup Completed",
@@ -454,6 +740,9 @@ class SharpLabAddonPreferences(AddonPreferences):
         layout.prop(self, "checkpoint_path")
         layout.prop(self, "workspace_path")
         layout.prop(self, "default_device")
+        layout.prop(self, "accept_model_license")
+        license_link = layout.operator("wm.url_open", text="Read Apple Model License", icon="URL")
+        license_link.url = _MODEL_LICENSE_URL
 
 
 class SharpLabSceneProperties(PropertyGroup):
@@ -544,6 +833,10 @@ class SHARPLAB_OT_run(Operator):
         input_path = Path(input_raw).expanduser()
         if not input_path.exists():
             self.report({"ERROR"}, f"Input path does not exist: {input_path}")
+            return {"CANCELLED"}
+
+        if not getattr(prefs, "accept_model_license", False):
+            self.report({"ERROR"}, "Accept the Apple model license in Add-on Preferences first.")
             return {"CANCELLED"}
 
         progress_started = False
@@ -705,6 +998,10 @@ class SHARPLAB_OT_download_model(Operator):
                 self.report({"INFO"}, "Sharp Lab is already set up.")
                 return {"FINISHED"}
 
+        if not getattr(prefs, "accept_model_license", False):
+            self.report({"ERROR"}, "Accept the Apple model license in Add-on Preferences before setup.")
+            return {"CANCELLED"}
+
         _reset_model_download_state()
         props.model_download_active = True
         props.model_download_percent = 0.0
@@ -844,6 +1141,7 @@ class SHARPLAB_PT_panel(Panel):
                 setup_box.label(text="Runtime: missing from this add-on package")
             setup_box.label(text=f"Model: {'ready' if checkpoint_ready else 'will be downloaded'}")
             setup_box.label(text=f"Workspace: {_workspace_root(prefs.workspace_path)}")
+            setup_box.prop(prefs, "accept_model_license")
             setup_box.operator(
                 "sharplab.download_model",
                 icon="IMPORT",

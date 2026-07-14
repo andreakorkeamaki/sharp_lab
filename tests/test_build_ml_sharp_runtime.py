@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest import mock
 
 
 def load_build_runtime_module():
@@ -17,7 +20,7 @@ def load_build_runtime_module():
 
 
 class BuildMlSharpRuntimeTests(unittest.TestCase):
-    def test_write_launchers_use_local_python_bootstrap(self) -> None:
+    def test_write_launchers_use_relocatable_standalone_runtime(self) -> None:
         module = load_build_runtime_module()
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -25,14 +28,36 @@ class BuildMlSharpRuntimeTests(unittest.TestCase):
 
             module.write_launchers(runtime_dir)
 
-            bootstrap = (runtime_dir / "sharp_bootstrap.py").read_text(encoding="utf-8")
             windows_launcher = (runtime_dir / "run-sharp.cmd").read_text(encoding="utf-8")
             posix_launcher = (runtime_dir / "run-sharp").read_text(encoding="utf-8")
 
-            self.assertIn("from sharp.cli import main_cli", bootstrap)
-            self.assertIn('"%VENV_DIR%\\Scripts\\python.exe" "%RUNTIME_DIR%\\sharp_bootstrap.py" %*', windows_launcher)
-            self.assertNotIn("sharp.exe", windows_launcher)
-            self.assertIn('exec "$VENV_DIR/bin/python" "$RUNTIME_DIR/sharp_bootstrap.py" "$@"', posix_launcher)
+            self.assertIn('"%RUNTIME_DIR%\\sharp-runtime\\sharp-runtime.exe" %*', windows_launcher)
+            self.assertNotIn(".venv", windows_launcher)
+            self.assertIn('exec "$RUNTIME_DIR/sharp-runtime/sharp-runtime" "$@"', posix_launcher)
+            self.assertNotIn(".venv", posix_launcher)
+
+    def test_write_sbom_creates_cyclonedx_package_inventory(self) -> None:
+        module = load_build_runtime_module()
+        packages = [{"name": "torch", "version": "2.7.0"}, {"name": "sharp", "version": "1.0.0"}]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runtime_dir = Path(temp_dir)
+            with mock.patch.object(
+                module.subprocess,
+                "run",
+                return_value=SimpleNamespace(stdout=json.dumps(packages)),
+            ) as subprocess_run:
+                module.write_sbom(
+                    Path("/build/python"),
+                    runtime_dir,
+                    "https://github.com/apple/ml-sharp.git",
+                    "abc123",
+                )
+
+            subprocess_run.assert_called_once()
+            payload = json.loads((runtime_dir / "sbom.cdx.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["bomFormat"], "CycloneDX")
+            self.assertEqual([entry["name"] for entry in payload["components"]], ["sharp", "torch"])
 
 
 if __name__ == "__main__":

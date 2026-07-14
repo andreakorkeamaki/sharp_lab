@@ -19,32 +19,31 @@ LOGGER = logging.getLogger(__name__)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="sharp-lab", description="Asset preparation tools for local SHARP experiments.")
+    parser = argparse.ArgumentParser(prog="sharp-lab", description="Local Apple SHARP desktop studio and CLI.")
     parser.add_argument("--config", help="Path to a sharp_lab TOML config file.")
     parser.add_argument("--log-level", help="Override configured log level.")
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    discover_parser = subparsers.add_parser("discover", help="Discover and import supported images.")
-    discover_parser.add_argument("--source", required=True, help="Directory to scan for image files.")
-
-    subparsers.add_parser("preprocess", help="Run the preprocessing pipeline.")
-
-    export_parser = subparsers.add_parser("export", help="Create an export bundle from processed assets.")
-    export_parser.add_argument("--name", required=True, help="Export bundle name.")
-
     sharp_parser = subparsers.add_parser("sharp", help="Local SHARP integration commands.")
     sharp_subparsers = sharp_parser.add_subparsers(dest="sharp_command", required=True)
 
-    sharp_plan_parser = sharp_subparsers.add_parser("plan", help="Create a SHARP submission plan from a bundle.")
-    sharp_plan_parser.add_argument("--bundle", required=True, help="Bundle directory to inspect.")
-
     sharp_predict_parser = sharp_subparsers.add_parser("predict", help="Run SHARP locally and store a tracked run.")
     sharp_predict_parser.add_argument("--input", required=True, help="Image or folder path to pass to SHARP.")
-    sharp_predict_parser.add_argument("--device", help="Device override: cpu, mps, or cuda.")
+    sharp_predict_parser.add_argument("--device", help="Device override: auto, cpu, mps, or cuda.")
 
     sharp_subparsers.add_parser("runs", help="List tracked SHARP runs.")
     sharp_subparsers.add_parser("status", help="Show local SHARP installation status.")
+    sharp_subparsers.add_parser("license-status", help="Show the Apple SHARP model license status.")
+    accept_license_parser = sharp_subparsers.add_parser(
+        "accept-model-license",
+        help="Record acceptance of the pinned Apple SHARP model license.",
+    )
+    accept_license_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm that you reviewed and accept the non-commercial research model license.",
+    )
 
     web_parser = subparsers.add_parser("web", help="Start the local sharp_lab web UI.")
     web_parser.add_argument("--host", help="Host to bind the web UI to.")
@@ -72,27 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(args.log_level or config.logging.level)
     app = SharpLabApplication(config)
 
-    if args.command == "discover":
-        imported_count = app.discover(Path(args.source).expanduser())
-        print(f"Imported {imported_count} image(s) into {config.paths.imports}")
-        return 0
-
-    if args.command == "preprocess":
-        processed_count = app.preprocess()
-        print(f"Processed {processed_count} image(s) into {config.paths.processed}")
-        return 0
-
-    if args.command == "export":
-        bundle_dir = app.export(args.name)
-        print(f"Created export bundle at {bundle_dir}")
-        return 0
-
     if args.command == "sharp":
-        if args.sharp_command == "plan":
-            plan = app.sharp_plan(Path(args.bundle).expanduser())
-            print(json.dumps(plan, indent=2))
-            return 0
-
         if args.sharp_command == "predict":
             run = app.sharp_predict(Path(args.input).expanduser(), device=args.device)
             print(json.dumps(run.to_dict(), indent=2))
@@ -104,6 +83,16 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.sharp_command == "status":
             print(json.dumps(app.sharp_status(), indent=2))
+            return 0
+
+        if args.sharp_command == "license-status":
+            print(json.dumps(app.model_license_status(), indent=2))
+            return 0
+
+        if args.sharp_command == "accept-model-license":
+            if not args.yes:
+                parser.error("accept-model-license requires --yes after you review the displayed license URL")
+            print(json.dumps(app.accept_model_license(), indent=2))
             return 0
 
     if args.command in {"web", "studio"}:

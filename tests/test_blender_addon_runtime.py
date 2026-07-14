@@ -110,6 +110,47 @@ def _make_context(addon_module, workspace: Path):
 
 
 class BlenderAddonRuntimeTests(unittest.TestCase):
+    def test_gaussian_ply_parser_preserves_splat_attributes(self) -> None:
+        addon = _load_addon_module()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ply_path = Path(temp_dir) / "gaussians.ply"
+            ply_path.write_text(
+                "\n".join(
+                    (
+                        "ply",
+                        "format ascii 1.0",
+                        "element vertex 1",
+                        "property float x",
+                        "property float y",
+                        "property float z",
+                        "property float f_dc_0",
+                        "property float f_dc_1",
+                        "property float f_dc_2",
+                        "property float opacity",
+                        "property float scale_0",
+                        "property float scale_1",
+                        "property float scale_2",
+                        "property float rot_0",
+                        "property float rot_1",
+                        "property float rot_2",
+                        "property float rot_3",
+                        "end_header",
+                        "1 2 3 0 0 0 0 0 0 0 1 0 0 0",
+                    )
+                )
+                + "\n",
+                encoding="ascii",
+            )
+
+            data = addon._read_gaussian_ply(ply_path)
+
+            self.assertIsNotNone(data)
+            self.assertEqual(data.count, 1)
+            self.assertEqual(list(data.positions), [1.0, 2.0, 3.0])
+            self.assertEqual(list(data.scales), [1.0, 1.0, 1.0])
+            self.assertEqual(list(data.rotations), [1.0, 0.0, 0.0, 0.0])
+            self.assertAlmostEqual(data.opacities[0], 0.5)
+
     def test_macos_bundled_runtime_is_copied_to_workspace(self) -> None:
         addon = _load_addon_module()
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -235,7 +276,7 @@ class BlenderAddonRuntimeTests(unittest.TestCase):
                 downloaded_urls,
                 [
                     "https://github.com/andreakorkeamaki/sharp_lab/releases/download/"
-                    "v0.1.17/sharp-lab-blender-addon-windows-v0.1.17.zip"
+                    "v0.2.0/sharp-lab-runtime-windows-x64-v0.2.0.zip"
                 ],
             )
 

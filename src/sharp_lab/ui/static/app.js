@@ -1,8 +1,11 @@
 import * as THREE from "three";
-import { OrbitControls } from "https://cdn.jsdelivr.net/npm/three@0.178.0/examples/jsm/controls/OrbitControls.js";
+import { OrbitControls } from "/assets/vendor/three/OrbitControls.js";
 import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
 
 const inputPathField = document.getElementById("input-path");
+const browseInputButton = document.getElementById("browse-input");
+const fileInput = document.getElementById("file-input");
+const inputDropZone = document.getElementById("input-drop-zone");
 const deviceField = document.getElementById("device");
 const runButton = document.getElementById("run-button");
 const jumpToRunsButton = document.getElementById("jump-to-runs");
@@ -17,9 +20,13 @@ const processingElapsed = document.getElementById("processing-elapsed");
 const processingDetail = document.getElementById("processing-detail");
 const processingSpinner = document.getElementById("processing-spinner");
 const progressBar = document.getElementById("progress-bar");
+const processingProgress = document.getElementById("processing-progress");
+const cancelRunButton = document.getElementById("cancel-run");
+const runLog = document.getElementById("run-log");
 const workspacePath = document.getElementById("workspace-path");
 const sharpStatus = document.getElementById("sharp-status");
 const checkpointStatus = document.getElementById("checkpoint-status");
+const footerVersion = document.getElementById("footer-version");
 const setupBanner = document.getElementById("setup-banner");
 const setupTitle = document.getElementById("setup-title");
 const setupHint = document.getElementById("setup-hint");
@@ -53,6 +60,8 @@ const decimationRatio = document.getElementById("decimation-ratio");
 const decimationValue = document.getElementById("decimation-value");
 const decimateRunButton = document.getElementById("decimate-run");
 const downloadPlyButton = document.getElementById("download-ply");
+const saveOrientedPlyButton = document.getElementById("save-oriented-ply");
+const exportSplatButton = document.getElementById("export-splat");
 const copyOutputPathButton = document.getElementById("copy-output-path");
 const appShell = document.querySelector(".app-shell");
 const runInfoPanel = document.getElementById("run-info-panel");
@@ -108,6 +117,9 @@ let currentAppConfig = null;
 let modelDownloadPoller = null;
 let processingStartedAt = null;
 let processingTimerId = null;
+let runPoller = null;
+let runPollInFlight = false;
+let runLogOffset = 0;
 const flyMovement = {
   forward: false,
   backward: false,
@@ -167,6 +179,9 @@ function updateProcessingClock() {
 }
 
 function startProcessingClock() {
+  if (processingStartedAt) {
+    return;
+  }
   processingStartedAt = Date.now();
   updateProcessingClock();
   clearInterval(processingTimerId);
@@ -180,43 +195,59 @@ function stopProcessingClock() {
   processingElapsed.textContent = "00:00";
 }
 
-function setProcessingState(state, message, detail) {
+function setProcessingState(state, message, detail, progress = null, stage = null) {
   processingBadge.classList.remove("is-running", "is-complete", "is-error");
+  progressBar.classList.remove("is-indeterminate");
   processingStateText.textContent = state;
   runStatus.textContent = message;
   processingDetail.textContent = detail;
-  processTitle.textContent = state === "Running" ? "Processing in progress" : state === "Complete" ? "Run completed" : state === "Error" ? "Run failed" : "Ready to run";
+  processTitle.textContent = ["Queued", "Running"].includes(state) ? "Processing in progress" : state === "Complete" ? "Run completed" : state === "Cancelled" ? "Run cancelled" : state === "Error" ? "Run failed" : "Ready to run";
 
-  if (state === "Running") {
-    processingBadge.textContent = "Running";
+  if (["Queued", "Running"].includes(state)) {
+    processingBadge.textContent = state;
     processingBadge.classList.add("is-running");
     processingSpinner.hidden = false;
-    progressBar.style.transform = "scaleX(0.68)";
+    cancelRunButton.hidden = false;
+    cancelRunButton.disabled = false;
+    if (typeof progress === "number") {
+      progressBar.style.transform = `scaleX(${Math.max(0, Math.min(100, progress)) / 100})`;
+      processingProgress.textContent = `${Math.round(progress)}%`;
+    } else {
+      progressBar.style.removeProperty("transform");
+      progressBar.classList.add("is-indeterminate");
+      processingProgress.textContent = stage || "Working";
+    }
     startProcessingClock();
     return;
   }
 
   processingSpinner.hidden = true;
+  cancelRunButton.hidden = true;
   if (state === "Complete") {
     processingBadge.textContent = "Complete";
     processingBadge.classList.add("is-complete");
     progressBar.style.transform = "scaleX(1)";
+    processingProgress.textContent = "100%";
   } else if (state === "Error") {
     processingBadge.textContent = "Error";
     processingBadge.classList.add("is-error");
     progressBar.style.transform = "scaleX(1)";
+    processingProgress.textContent = "Failed";
+  } else if (state === "Cancelled") {
+    processingBadge.textContent = "Cancelled";
+    processingBadge.classList.add("is-error");
+    progressBar.style.transform = "scaleX(0)";
+    processingProgress.textContent = "Cancelled";
   } else {
     processingBadge.textContent = "Idle";
     progressBar.style.transform = "scaleX(0.18)";
+    processingProgress.textContent = "Idle";
   }
   stopProcessingClock();
 }
 
 function setBusy(isBusy) {
   runButton.disabled = isBusy;
-  jumpToRunsButton.disabled = isBusy;
-  refreshRunsButton.disabled = isBusy;
-  refreshRunsTopButton.disabled = isBusy;
   openLatestRunButton.disabled = isBusy || !findLatestCompletedRun(currentRuns);
   inputPathField.disabled = isBusy;
   deviceField.disabled = isBusy;
@@ -498,7 +529,7 @@ function describeSetup(sharp, release) {
       checkpoint: "waiting for runtime",
       title: canInstallRuntime ? "This build still needs the SHARP runtime" : "No local SHARP runtime was found",
       hint: canInstallRuntime
-        ? "Open Setup to install the SHARP runtime into this app folder before running predictions."
+        ? "Open Setup to install the SHARP runtime into Sharp Lab’s writable local data folder before running predictions."
         : "This workspace does not include a bundled SHARP runtime. Add runtime/run-sharp here, point sharp_lab.toml at an existing SHARP install, or use a packaged build that already bundles the runtime.",
       canDownload: false,
       quiet: false,
@@ -561,6 +592,8 @@ function updateEditorMeta(run) {
     artifactSelect.disabled = true;
     decimateRunButton.disabled = true;
     downloadPlyButton.disabled = true;
+    saveOrientedPlyButton.disabled = true;
+    exportSplatButton.disabled = true;
     copyOutputPathButton.disabled = true;
     return;
   }
@@ -587,6 +620,8 @@ function updateEditorMeta(run) {
   }
   decimateRunButton.disabled = !run.viewer_urls?.length;
   downloadPlyButton.disabled = !activeArtifact;
+  saveOrientedPlyButton.disabled = !activeArtifact;
+  exportSplatButton.disabled = !activeArtifact;
   copyOutputPathButton.disabled = false;
 }
 
@@ -651,6 +686,17 @@ function renderRuns(runs) {
       }
     });
     actions.appendChild(copyLogButton);
+
+    if (["queued", "running"].includes(run.status)) {
+      const cancelButton = document.createElement("button");
+      cancelButton.type = "button";
+      cancelButton.className = "secondary";
+      cancelButton.textContent = "Cancel";
+      cancelButton.addEventListener("click", async () => {
+        await cancelRun(run.run_id);
+      });
+      actions.appendChild(cancelButton);
+    }
 
     item.appendChild(actions);
     runsList.appendChild(item);
@@ -776,6 +822,7 @@ async function fetchConfig() {
   workspacePath.textContent = payload.workspace;
   sharpStatus.textContent = setup.runtime;
   checkpointStatus.textContent = setup.checkpoint;
+  footerVersion.textContent = payload.release?.release_version || "local";
   setupTitle.textContent = setup.title;
   setupHint.textContent = setup.hint;
   setupBanner.classList.toggle("is-quiet", setup.quiet);
@@ -785,6 +832,15 @@ async function fetchConfig() {
 }
 
 async function downloadModel() {
+  if (!currentAppConfig?.model_license?.accepted) {
+    setProcessingState(
+      "Error",
+      "Review the Apple model license before downloading.",
+      "Open System Setup, accept the non-commercial research license, then return to the Studio.",
+    );
+    openSetup();
+    return;
+  }
   downloadModelButton.disabled = true;
   downloadModelButton.textContent = "Downloading...";
   setupTitle.textContent = "Downloading the Apple SHARP model";
@@ -825,8 +881,143 @@ async function fetchRuns() {
   renderRuns(currentRuns);
   updateLatestRun(currentRuns[0] ?? null);
   updateEditorMeta(getActiveRun());
-  setBusy(false);
   return currentRuns;
+}
+
+function stopRunPolling() {
+  if (runPoller) {
+    window.clearInterval(runPoller);
+    runPoller = null;
+  }
+}
+
+async function fetchRunLog(runId) {
+  const response = await fetch(`/api/runs/${encodeURIComponent(runId)}/log?offset=${runLogOffset}`);
+  if (!response.ok) {
+    throw new Error("Could not read the live SHARP log.");
+  }
+  const payload = await response.json();
+  if (payload.log.text) {
+    if (runLogOffset === 0) {
+      runLog.textContent = "";
+    }
+    runLog.textContent += payload.log.text;
+    runLog.scrollTop = runLog.scrollHeight;
+  }
+  runLogOffset = payload.log.next_offset;
+}
+
+function renderActiveRun(run) {
+  const state = run.status === "queued" ? "Queued" : "Running";
+  const stage = (run.stage || run.status).replaceAll("-", " ");
+  setProcessingState(
+    state,
+    run.status === "queued" ? `Run ${run.run_id} is queued.` : `Running ${run.run_id}.`,
+    `Device: ${run.device}. Current stage: ${stage}. Live output is shown below.`,
+    run.progress,
+    stage,
+  );
+}
+
+async function pollActiveRun(runId) {
+  if (runPollInFlight) {
+    return;
+  }
+  runPollInFlight = true;
+  try {
+    const response = await fetch(`/api/runs/${encodeURIComponent(runId)}`);
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload.error || "Could not refresh the active run.");
+    }
+    const run = payload.run;
+    currentRuns = currentRuns.some((entry) => entry.run_id === run.run_id)
+      ? currentRuns.map((entry) => entry.run_id === run.run_id ? run : entry)
+      : [run, ...currentRuns];
+    renderRuns(currentRuns);
+    await fetchRunLog(runId);
+
+    if (["queued", "running"].includes(run.status)) {
+      renderActiveRun(run);
+      return;
+    }
+
+    stopRunPolling();
+    setBusy(false);
+    await fetchRuns();
+    if (run.status === "completed") {
+      updateLatestRun(run);
+      setProcessingState("Complete", `Created run ${run.run_id}.`, "Open the completed run in the Editor to inspect and export it.", 100);
+    } else if (run.status === "cancelled") {
+      setProcessingState("Cancelled", "The SHARP run was cancelled.", "Its partial log remains available in Run history.");
+    } else {
+      setProcessingState("Error", run.error || "SHARP run failed.", "Review the live log or the saved run log for details.");
+    }
+  } catch (error) {
+    console.error(error);
+    stopRunPolling();
+    setBusy(false);
+    setProcessingState("Error", error.message, "The run may still exist in Run history; refresh to inspect its state.");
+  } finally {
+    runPollInFlight = false;
+  }
+}
+
+function startRunPolling(run) {
+  stopRunPolling();
+  activeRunId = run.run_id;
+  runLogOffset = 0;
+  runLog.textContent = "Waiting for SHARP output...";
+  setBusy(true);
+  renderActiveRun(run);
+  runPoller = window.setInterval(() => pollActiveRun(run.run_id), 700);
+  pollActiveRun(run.run_id);
+}
+
+async function cancelRun(runId = activeRunId) {
+  if (!runId) {
+    return;
+  }
+  cancelRunButton.disabled = true;
+  try {
+    const response = await fetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload.error || "Could not cancel the run.");
+    }
+    setProcessingState("Running", "Cancellation requested.", "Waiting for the SHARP process to stop.", null, "cancelling");
+  } catch (error) {
+    console.error(error);
+    cancelRunButton.disabled = false;
+    setProcessingState("Error", error.message, "The run is still active unless Run history reports otherwise.");
+  }
+}
+
+async function uploadInputFile(file) {
+  if (!file) {
+    return;
+  }
+  setProcessingState("Running", `Importing ${file.name}...`, "Copying the selected image into the local Sharp Lab workspace.", null, "uploading");
+  setBusy(true);
+  try {
+    const response = await fetch(`/api/inputs?filename=${encodeURIComponent(file.name)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload.error || "Could not import the selected image.");
+    }
+    inputPathField.value = payload.input.path;
+    setProcessingState("Idle", `${file.name} is ready.`, "Choose a device or keep Auto, then start the SHARP run.");
+  } catch (error) {
+    console.error(error);
+    setProcessingState("Error", error.message, "Choose another image or paste a local path.");
+  } finally {
+    setBusy(false);
+    fileInput.value = "";
+  }
 }
 
 async function createRun() {
@@ -838,7 +1029,7 @@ async function createRun() {
 
   setView("process");
   setBusy(true);
-  setProcessingState("Running", "Running SHARP locally. This can take a while on CPU.", "You can stay here while the process runs, then jump into Runs or the Editor when it completes.");
+  setProcessingState("Queued", "Preparing the SHARP run.", "The job will start as soon as the local runtime is available.", 0, "queued");
 
   try {
     const response = await fetch("/api/predict", {
@@ -852,14 +1043,12 @@ async function createRun() {
     }
 
     const run = payload.run;
-    activeRunId = run.run_id;
-    await fetchRuns();
-    updateLatestRun(currentRuns[0] ?? run);
-    setProcessingState("Complete", `Created run ${run.run_id}.`, "Open the latest run or browse the full run history to continue in the editor.");
+    currentRuns = [run, ...currentRuns.filter((entry) => entry.run_id !== run.run_id)];
+    renderRuns(currentRuns);
+    startRunPolling(run);
   } catch (error) {
     console.error(error);
     setProcessingState("Error", error.message, "Check the run log path in the Runs page if SHARP failed before producing output.");
-  } finally {
     setBusy(false);
   }
 }
@@ -910,6 +1099,78 @@ function downloadCurrentPly() {
   link.click();
   link.remove();
   editorStatus.textContent = "Started download for the current `.ply`.";
+}
+
+async function saveOrientedCopy() {
+  const run = getActiveRun();
+  const artifact = getArtifactForRun(run);
+  if (!run || !artifact) {
+    editorStatus.textContent = "Open a run with a PLY output first.";
+    return;
+  }
+
+  const rotationDegrees = [currentRotation.x, currentRotation.y, currentRotation.z]
+    .map((value) => THREE.MathUtils.radToDeg(value));
+  saveOrientedPlyButton.disabled = true;
+  editorStatus.textContent = `Saving the current orientation into a new copy of ${artifact.filename}...`;
+  try {
+    const response = await fetch(`/api/runs/${encodeURIComponent(run.run_id)}/transform`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filename: artifact.filename,
+        rotation_degrees: rotationDegrees,
+      }),
+    });
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload.error || "Could not save the oriented PLY.");
+    }
+    currentRuns = currentRuns.map((entry) => entry.run_id === run.run_id ? payload.run : entry);
+    renderRuns(currentRuns);
+    await openRunInEditor(run.run_id, payload.transform.output_file);
+    editorStatus.textContent = `Saved ${payload.transform.output_file}; its orientation is now part of the PLY data.`;
+  } catch (error) {
+    console.error(error);
+    editorStatus.textContent = error.message;
+  } finally {
+    saveOrientedPlyButton.disabled = !getArtifactForRun(getActiveRun());
+  }
+}
+
+async function exportCurrentSplat() {
+  const run = getActiveRun();
+  const artifact = getArtifactForRun(run);
+  if (!run || !artifact) {
+    editorStatus.textContent = "Open a Gaussian PLY first.";
+    return;
+  }
+  exportSplatButton.disabled = true;
+  editorStatus.textContent = `Converting ${artifact.filename} to the portable .splat format...`;
+  try {
+    const response = await fetch(`/api/runs/${encodeURIComponent(run.run_id)}/export`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename: artifact.filename, format: "splat" }),
+    });
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload.error || "Could not export .splat.");
+    }
+    currentRuns = currentRuns.map((entry) => entry.run_id === run.run_id ? payload.run : entry);
+    const link = document.createElement("a");
+    link.href = payload.export.url;
+    link.download = payload.export.output_file;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    editorStatus.textContent = `Exported ${payload.export.output_file} with ${payload.export.gaussians} Gaussians.`;
+  } catch (error) {
+    console.error(error);
+    editorStatus.textContent = error.message;
+  } finally {
+    exportSplatButton.disabled = !getArtifactForRun(getActiveRun());
+  }
 }
 
 async function copyOutputPath() {
@@ -983,11 +1244,30 @@ function animate() {
 }
 
 runButton.addEventListener("click", createRun);
+cancelRunButton.addEventListener("click", () => cancelRun());
+browseInputButton.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => uploadInputFile(fileInput.files?.[0]));
+inputDropZone.addEventListener("dragover", (event) => {
+  event.preventDefault();
+  inputDropZone.classList.add("is-dragging");
+});
+inputDropZone.addEventListener("dragleave", () => inputDropZone.classList.remove("is-dragging"));
+inputDropZone.addEventListener("drop", (event) => {
+  event.preventDefault();
+  inputDropZone.classList.remove("is-dragging");
+  uploadInputFile(event.dataTransfer?.files?.[0]);
+});
 jumpToRunsButton.addEventListener("click", () => setView("runs"));
 refreshRunsButton.addEventListener("click", async () => {
   try {
     await fetchRuns();
-    setProcessingState("Idle", "Runs refreshed.", "Browse your history or start another SHARP run.");
+    const activeRun = currentRuns.find((run) => ["queued", "running"].includes(run.status));
+    if (activeRun) {
+      startRunPolling(activeRun);
+    } else {
+      setBusy(false);
+      setProcessingState("Idle", "Runs refreshed.", "Browse your history or start another SHARP run.");
+    }
   } catch (error) {
     console.error(error);
     setProcessingState("Error", error.message, "The app could not refresh the local run history.");
@@ -1026,6 +1306,8 @@ turnLeftButton.addEventListener("click", () => rotateCurrent("y", Math.PI / 2));
 turnRightButton.addEventListener("click", () => rotateCurrent("y", -Math.PI / 2));
 resetPoseButton.addEventListener("click", resetPose);
 downloadPlyButton.addEventListener("click", downloadCurrentPly);
+saveOrientedPlyButton.addEventListener("click", saveOrientedCopy);
+exportSplatButton.addEventListener("click", exportCurrentSplat);
 copyOutputPathButton.addEventListener("click", copyOutputPath);
 artifactSelect.addEventListener("change", async () => {
   const run = getActiveRun();
@@ -1071,6 +1353,12 @@ onResize();
       startModelDownloadPolling();
     }
     await fetchRuns();
+    const activeRun = currentRuns.find((run) => ["queued", "running"].includes(run.status));
+    if (activeRun) {
+      startRunPolling(activeRun);
+    } else {
+      setBusy(false);
+    }
   } catch (error) {
     console.error(error);
     setProcessingState("Error", error.message, "The local UI could not load its initial configuration.");

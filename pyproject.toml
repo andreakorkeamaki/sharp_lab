@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=58", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "sharp_lab"
-version = "0.1.17"
-description = "Local tools for experimenting with iPhone photos and preparing assets for Apple SHARP workflows."
+version = "0.2.0"
+description = "Local desktop studio for converting images into Gaussian splats with Apple SHARP."
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
   { name = "Andrea Korkeamaki" }
 ]
@@ -16,7 +17,6 @@ keywords = ["photos", "image-processing", "cli", "workflow", "apple"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
@@ -47,7 +47,14 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-"sharp_lab.ui" = ["static/*.html", "static/*.css", "static/*.js"]
+"sharp_lab.ui" = [
+  "static/*.html",
+  "static/*.css",
+  "static/*.js",
+  "static/vendor/three/*.js",
+  "static/vendor/spark/*.js",
+  "static/vendor/licenses/*.txt"
+]
 
 [tool.pytest.ini_options]
 addopts = "-q"

@@ -12,10 +12,11 @@
   "sharp": {
     "executable": "./runtime/run-sharp",
     "checkpoint": "./runtime/models/sharp_2572gikvuh.pt",
-    "default_device": "cpu"
+    "default_device": "auto"
   },
   "web": {
     "host": "127.0.0.1",
-    "port": 4173
+    "port": 4173,
+    "allow_remote": false
   }
 }

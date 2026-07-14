@@ -58,29 +58,25 @@ class BlenderAddonBuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_root = Path(temp_dir)
             runtime_dir = temp_root / "runtime"
-            site_packages = runtime_dir / ".venv" / "Lib" / "site-packages"
-            site_packages.mkdir(parents=True)
-            (site_packages / "sharp_lab_placeholder.py").write_text("value = 1\n", encoding="utf-8")
-            (site_packages / "__editable__.sharp_lab-0.1.8.pth").write_text("remove me\n", encoding="utf-8")
+            standalone = runtime_dir / "sharp-runtime"
+            standalone.mkdir(parents=True)
+            (standalone / "sharp-runtime.exe").write_bytes(b"exe")
+            (runtime_dir / "run-sharp.cmd").write_text(
+                '"%RUNTIME_DIR%\\sharp-runtime\\sharp-runtime.exe" %*\n',
+                encoding="utf-8",
+            )
             (runtime_dir / "build-info.json").write_text('{"name":"runtime"}', encoding="utf-8")
             (runtime_dir / "licenses").mkdir()
             (runtime_dir / "licenses" / "README.md").write_text("license", encoding="utf-8")
-
-            nupkg_path = temp_root / "python.3.11.9.nupkg"
-            with zipfile.ZipFile(nupkg_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                archive.writestr("tools/python.exe", "")
 
             destination = temp_root / "portable-runtime"
             WINDOWS_BUILDER._reset_dir(WINDOWS_BUILDER.BUILD_ROOT)
             WINDOWS_BUILDER.build_portable_runtime(
                 destination,
                 runtime_source_dir=runtime_dir,
-                python_nupkg_path=nupkg_path,
             )
 
-            self.assertTrue((destination / "python" / "tools" / "python.exe").exists())
-            self.assertTrue((destination / "python" / "tools" / "Lib" / "site-packages" / "sharp_lab_placeholder.py").exists())
-            self.assertFalse((destination / "python" / "tools" / "Lib" / "site-packages" / "__editable__.sharp_lab-0.1.8.pth").exists())
+            self.assertTrue((destination / "sharp-runtime" / "sharp-runtime.exe").exists())
             self.assertTrue((destination / "run-sharp.cmd").exists())
 
 
